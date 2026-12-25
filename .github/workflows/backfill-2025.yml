@@ -1,0 +1,90 @@
+name: Auto Backfill 2025 PCC Data
+
+on:
+  # 2025 full year (246 business days) is complete; keep workflow_dispatch for manual use only.
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: pcc-probe-write
+  cancel-in-progress: false
+
+jobs:
+  backfill-2025:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup PHP 8.6
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.6'
+          extensions: curl, json, mbstring, openssl, zlib
+
+      - name: Find newest missing 2025 date and fetch next batch
+        id: backfill
+        env:
+          OPENFUN_API_TOKEN: ${{ secrets.OPENFUN_API_TOKEN }}
+        run: |
+          NEXT_TO=$(php -r '
+            require "scripts/probe_lib.php";
+            $holidays = pcc_load_taiwan_holidays("2025", "data", true);
+            $empty = is_file("data/empty_dates.json")
+                ? (json_decode((string)file_get_contents("data/empty_dates.json"), true) ?: [])
+                : [];
+            $cur = new DateTimeImmutable("20251231", new DateTimeZone("Asia/Taipei"));
+            $end = new DateTimeImmutable("20250101", new DateTimeZone("Asia/Taipei"));
+            while ($cur >= $end) {
+                $ymd = $cur->format("Ymd");
+                $wday = (int)$cur->format("N");
+                if ($wday < 6 && !isset($holidays[$ymd]) && !isset($empty[$ymd]) && !is_file("data/tenders/2025/{$ymd}.jsonl.gz")) {
+                    echo $ymd;
+                    exit(0);
+                }
+                $cur = $cur->modify("-1 day");
+            }
+          ')
+
+          if [ -z "$NEXT_TO" ]; then
+            echo "All 2025 business dates (20250101..20251231) are already present!"
+            echo "run_intel=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "Resuming 2025 backfill backwards from ${NEXT_TO} down to 20250101..."
+          php scripts/probe.php \
+            --source=openfun \
+            --from=20250101 \
+            --to="$NEXT_TO" \
+            --skip-lists \
+            --limit=0 \
+            --sleep-ms=2200 \
+            --max-minutes=22 \
+            --data-dir=data \
+            --out=probe-report.json \
+            --summary=probe-summary.md
+          echo "run_intel=true" >> "$GITHUB_OUTPUT"
+
+      - name: Commit newly backfilled 2025 PCC raw data
+        if: steps.backfill.outputs.run_intel == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(data): auto backfill 2025 PCC tenders [skip ci]"
+            git pull --rebase --autostash origin "${GITHUB_REF_NAME}"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+          else
+            echo "No new 2025 raw data committed in this cycle."
+          fi
+
+      - name: Rebuild and publish intel shards to intel-latest
+        if: steps.backfill.outputs.run_intel == 'true'
+        run: |
+          php scripts/build_intel.php --data-dir=data
+          bash scripts/publish_intel_branch.sh data intel-latest origin
