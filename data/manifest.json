@@ -1,29 +1,39 @@
 {
     "schema_version": 1,
     "source": "https://web.pcc.gov.tw/",
-    "updated_at": "2026-12-30T17:53:13+08:00",
-    "latest_date": 20261230,
+    "updated_at": "2026-12-31T02:20:55+08:00",
+    "latest_date": 20261231,
     "oldest_date": 20240102,
-    "total_dates": 741,
+    "total_dates": 742,
     "total_listed_records": 19621,
-    "total_parsed_records": 1822014,
+    "total_parsed_records": 1822288,
     "last_run": {
-        "finished_at": "2026-12-30T17:53:13+08:00",
-        "verdict": "BLOCKED_AT_LIST",
+        "finished_at": "2026-12-31T02:20:55+08:00",
+        "verdict": "OPENFUN_API_COMPLETE",
         "source_mode": "openfun_api",
         "php_version": "8.6.1",
         "proxy_mode": "direct",
         "egress_country": "US",
-        "newly_saved": 84
+        "newly_saved": 274
     },
     "dates": {
+        "20261231": {
+            "roc_date": "115年12月31日",
+            "list_publish_count": 0,
+            "list_unpublish_count": 0,
+            "list_total": 0,
+            "parsed_count": 251,
+            "complete": true,
+            "list_file": null,
+            "data_file": "data/tenders/2026/20261231.jsonl.gz"
+        },
         "20261230": {
             "roc_date": "115年12月30日",
             "list_publish_count": 0,
             "list_unpublish_count": 0,
             "list_total": 0,
-            "parsed_count": 3956,
-            "complete": false,
+            "parsed_count": 3979,
+            "complete": true,
             "list_file": null,
             "data_file": "data/tenders/2026/20261230.jsonl.gz"
         },
