@@ -33,6 +33,7 @@ $options = getopt('', [
     'data-dir::',
     'source::',
     'refresh',
+    'include-today::',
     'skip-lists',
     'out::',
     'summary::',
@@ -50,7 +51,11 @@ $envOrNull = static function (string $name): ?string {
 $rawDate = trim((string)($options['date'] ?? $envOrNull('PROBE_DATE') ?? ''));
 $fromDate = trim((string)($options['from'] ?? $envOrNull('PROBE_FROM') ?? ''));
 $toDate = trim((string)($options['to'] ?? $envOrNull('PROBE_TO') ?? ''));
-$days = max(1, (int)($options['days'] ?? $envOrNull('PROBE_DAYS') ?? 3));
+$days = max(1, (int)($options['days'] ?? $envOrNull('PROBE_DAYS') ?? 4));
+$includeTodayRaw = $options['include-today'] ?? $envOrNull('PROBE_INCLUDE_TODAY');
+$includeToday = $includeTodayRaw === null
+    ? true
+    : !in_array(strtolower((string)$includeTodayRaw), ['0', 'false', 'no'], true);
 
 if ($fromDate !== '' || $toDate !== '') {
     $resolvedFrom = $fromDate !== '' ? $fromDate : $toDate;
@@ -59,7 +64,7 @@ if ($fromDate !== '' || $toDate !== '') {
 } elseif ($rawDate !== '') {
     $targetDates = [$rawDate];
 } else {
-    $targetDates = pcc_recent_calendar_dates($days);
+    $targetDates = pcc_recent_calendar_dates($days, null, $includeToday);
 }
 
 $limit = max(0, (int)($options['limit'] ?? $envOrNull('PROBE_LIMIT') ?? 50));
@@ -408,11 +413,14 @@ foreach ($detailDateOrder as $ymd) {
     $dayNewlySaved = 0;
     $dayUpdated = false;
 
+    $todayYmd = date('Ymd');
+    $isToday = ($ymd === $todayYmd);
     $weekdayNum = (int)date('N', strtotime($ymd));
-    $alreadyKnownEmpty = !$refresh && isset($emptyDatesMap[$ymd]);
+    $alreadyKnownEmpty = !$refresh && !$isToday && isset($emptyDatesMap[$ymd]);
 
     $shouldFetchOpenFun = $useOpenFun && !$alreadyKnownEmpty && (
         $refresh ||
+        $isToday ||
         ($dayTotal > 0 ? count($pendingAll) > 0 : (!$state['list_healthy'] && count($existingTenders) === 0))
     );
 
@@ -467,7 +475,11 @@ foreach ($detailDateOrder as $ymd) {
             $counts['ok']++;
             $consecutiveStops = 0;
             $records = $apiDecoded['records'];
-            if (count($records) === 0 && count($existingTenders) === 0) {
+            if (count($records) > 0 && isset($emptyDatesMap[$ymd])) {
+                unset($emptyDatesMap[$ymd]);
+                $emptyDatesDirty = true;
+            }
+            if (!$isToday && count($records) === 0 && count($existingTenders) === 0) {
                 $emptyDatesMap[$ymd] = 'empty_api';
                 $emptyDatesDirty = true;
             }

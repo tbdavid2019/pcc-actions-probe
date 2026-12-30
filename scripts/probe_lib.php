@@ -23,17 +23,21 @@ function pcc_default_business_date(?int $nowTs = null): string
 }
 
 /**
- * Return the most recent $days calendar days strictly before today (Asia/Taipei), newest first.
+ * Return the most recent $days calendar days (Asia/Taipei), newest first.
+ * When $includeToday is true, starts from today; otherwise strictly before today.
  *
  * @return string[]
  */
-function pcc_recent_calendar_dates(int $days = 1, ?int $nowTs = null): array
+function pcc_recent_calendar_dates(int $days = 1, ?int $nowTs = null, bool $includeToday = false): array
 {
     $days = max(1, $days);
     $tz = new DateTimeZone('Asia/Taipei');
     $dt = (new DateTimeImmutable('@' . ($nowTs ?? time())))->setTimezone($tz);
     $dates = [];
-    for ($i = 0; $i < $days; $i++) {
+    if ($includeToday) {
+        $dates[] = $dt->format('Ymd');
+    }
+    while (count($dates) < $days) {
         $dt = $dt->modify('-1 day');
         $dates[] = $dt->format('Ymd');
     }

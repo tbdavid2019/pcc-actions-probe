@@ -22,6 +22,7 @@ assert_same('20261223', pcc_default_business_date($thuTs), 'Thursday rolls back 
 assert_same(['20261223', '20261222', '20261221', '20261218'], pcc_recent_business_dates(4, $thuTs), 'Recent 4 business days skip weekend');
 $sunTs = strtotime('2026-12-27 06:00:00 +08:00');
 assert_same(['20261226', '20261225', '20261224'], pcc_recent_calendar_dates(3, $sunTs), 'Recent 3 calendar days include Saturday');
+assert_same(['20261227', '20261226', '20261225', '20261224'], pcc_recent_calendar_dates(4, $sunTs, true), 'Recent 4 calendar days with includeToday start at today');
 
 // 2. ROC date conversion
 assert_same('115年12月23日', pcc_roc_date_str('20261223'), 'ROC date conversion');

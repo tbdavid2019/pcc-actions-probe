@@ -2,8 +2,11 @@ name: Collect PCC Data
 
 on:
   schedule:
-    # Every day at 06:00 Asia/Taipei (22:00 UTC) checking recent 3 calendar days
+    # 4x daily (Asia/Taipei 06:00, 12:00, 16:00, 19:00) checking today + recent 3 days
     - cron: '0 22 * * *'
+    - cron: '0 4 * * *'
+    - cron: '0 8 * * *'
+    - cron: '0 11 * * *'
   workflow_dispatch:
     inputs:
       date:
@@ -22,9 +25,9 @@ on:
         default: ''
         type: string
       days:
-        description: 'Number of recent Taipei calendar days when date/from_date are empty'
+        description: 'Number of recent Taipei calendar days (including today) when date/from_date are empty'
         required: false
-        default: '3'
+        default: '4'
         type: string
       refresh:
         description: 'Re-fetch and overwrite existing dates (e.g. after schema upgrade)'
@@ -78,7 +81,7 @@ jobs:
           PROBE_DATE: ${{ inputs.date }}
           PROBE_FROM: ${{ inputs.from_date }}
           PROBE_TO: ${{ inputs.to_date }}
-          PROBE_DAYS: ${{ inputs.days || '3' }}
+          PROBE_DAYS: ${{ inputs.days || '4' }}
           PCC_REFRESH: ${{ inputs.refresh }}
           PCC_SOURCE: ${{ inputs.source || 'auto' }}
           PROBE_LIMIT: ${{ inputs.sample_limit || '50' }}
