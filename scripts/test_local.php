@@ -168,6 +168,9 @@ $winnerProfile = $winnerShard['data']['87654321'] ?? null;
 assert_same(100.0, (float)$winnerProfile['stats']['win_rate'], 'Winner win_rate computed');
 assert_same(97.37, (float)$winnerProfile['stats']['floor_ratio_avg'], 'Winner floor ratio computed');
 assert_same(true, is_file($tmpDir . '/intel/search_index.json.gz'), 'search_index.json.gz generated');
+$dailyToday = json_decode((string)file_get_contents($tmpDir . '/intel/daily_awards_today.json'), true);
+assert_same('20261223', $dailyToday['date'] ?? null, 'daily_awards_today date is string');
+assert_same(1, count($dailyToday['items'] ?? []), 'daily_awards_today populates items cleanly');
 
 // 9. Listed company matching (direct + branch + subsidiary)
 $listedLookup = pcc_prepare_listed_lookup([

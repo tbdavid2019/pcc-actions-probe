@@ -208,11 +208,11 @@ foreach ($dedupedAwards as $row) {
         $awardDatesSeen[$ymd] = true;
     }
 }
-$awardDatesDesc = array_keys($awardDatesSeen);
+$awardDatesDesc = array_map('strval', array_keys($awardDatesSeen));
 rsort($awardDatesDesc, SORT_STRING);
 $recentAwardDates = array_slice($awardDatesDesc, 0, 14);
 $recentAwardDateSet = array_flip($recentAwardDates);
-$latestAwardsDate = $recentAwardDates[0] ?? null;
+$latestAwardsDate = isset($recentAwardDates[0]) ? (string)$recentAwardDates[0] : null;
 
 $dailyAwardTendersSeen = [];
 $dailyUniqueWinners = [];
