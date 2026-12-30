@@ -121,8 +121,31 @@ foreach ($files as $fileIdx => $file) {
             continue;
         }
 
-        if (!isset($dedupedAwards[$dedupKey]) || strcmp($ymd, (string)$dedupedAwards[$dedupKey]['date']) >= 0) {
-            $dedupedAwards[$dedupKey] = $row;
+        $fn = (string)($row['filename'] ?? '');
+        $revNum = 0;
+        if (preg_match('/^BDM-(\d+)-(\d+)$/', $fn, $bm)) {
+            $revNum = (int)$bm[1];
+            $baseNoticeId = $bm[2];
+        } elseif (preg_match('/^aaa-(\d+)$/', $fn, $am)) {
+            $revNum = ($type === '更正決標公告') ? 2 : 1;
+            $baseNoticeId = 'aaa-' . $am[1];
+        } else {
+            $baseNoticeId = $fn !== '' ? $fn : uniqid('', true);
+        }
+        $awardDedupKey = ($unitId !== '' && $jobNum !== '')
+            ? "{$unitId}|{$jobNum}|{$baseNoticeId}"
+            : "{$ymd}|{$baseNoticeId}";
+
+        if (!isset($dedupedAwards[$awardDedupKey])) {
+            $dedupedAwards[$awardDedupKey] = $row;
+            $dedupedAwardRev[$awardDedupKey] = $revNum;
+        } else {
+            $dateCmp = strcmp($ymd, (string)$dedupedAwards[$awardDedupKey]['date']);
+            $prevRev = $dedupedAwardRev[$awardDedupKey] ?? 0;
+            if ($dateCmp > 0 || ($dateCmp === 0 && $revNum >= $prevRev)) {
+                $dedupedAwards[$awardDedupKey] = $row;
+                $dedupedAwardRev[$awardDedupKey] = $revNum;
+            }
         }
     }
 }
@@ -398,7 +421,7 @@ foreach ($dedupedAwards as $row) {
                 $dailyGroupListedTickers[$ymd][$stockCode] = true;
                 if (($match['stock_market'] ?? '') === 'TPEx') {
                     $tpexGroupByDate[$ymd][$stockCode] = true;
-                } else {
+                } elseif (($match['stock_market'] ?? '') === 'TWSE') {
                     $twseGroupByDate[$ymd][$stockCode] = true;
                 }
             }
@@ -718,7 +741,7 @@ for ($bucket = 0; $bucket < 25; $bucket++) {
                 $c['yearly'][$year]['wins']++;
                 $myWinAmt = !$isMultiWinner
                     ? ($me['amount'] ?? $awardAmt)
-                    : (($multiAmountsReliableStep2 && $me['amount'] !== null && ($awardAmt === null || $me['amount'] < $awardAmt)) ? $me['amount'] : $awardAmt);
+                    : (($multiAmountsReliableStep2 && $me['amount'] !== null && ($awardAmt === null || $me['amount'] < $awardAmt)) ? $me['amount'] : null);
                 if ($myWinAmt !== null) {
                     $c['total_award_amount'] += $myWinAmt;
                     $c['yearly'][$year]['award_amount'] += $myWinAmt;

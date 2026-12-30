@@ -689,7 +689,10 @@ function pcc_build_summary_from_api_record(array $apiRecord): array
                 $posCount++;
             }
         }
-        if ($posCount > 1 && $sumAmt > (int)round($tenderAwardAmt * 1.05)) {
+        if (
+            ($posCount > 1 && $sumAmt > (int)round($tenderAwardAmt * 1.05))
+            || ($posCount === 1 && $sumAmt >= $tenderAwardAmt)
+        ) {
             foreach (array_keys($resolvedWinnerAmt) as $wName) {
                 $resolvedWinnerAmt[$wName] = null;
             }
@@ -1030,8 +1033,15 @@ function pcc_load_taiwan_holidays(string $year, string $dataDir, bool $allowNetw
 
 function pcc_normalize_company_base(string $name): string
 {
-    $cleaned = preg_replace('/\s*\([^)]*\)\s*$/u', '', trim($name));
+    $cleaned = preg_replace('/\s*(?:\([^)]*\)|（[^）]*）)\s*$/u', '', trim($name));
     return trim((string)$cleaned);
+}
+
+function pcc_name_lookup_key(string $name): string
+{
+    $base = pcc_normalize_company_base($name);
+    $base = str_replace('台', '臺', $base);
+    return preg_replace('/\s+/u', '', $base) ?? $base;
 }
 
 function pcc_extract_company_branch_head(string $baseName): ?string
@@ -1058,7 +1068,12 @@ function pcc_prepare_listed_lookup(array $listedPayload): array
         if (!is_array($entry) || empty($entry['name'])) {
             continue;
         }
-        $byName[trim((string)$entry['name'])] = $entry;
+        $rawName = trim((string)$entry['name']);
+        $byName[$rawName] = $entry;
+        $normKey = pcc_name_lookup_key($rawName);
+        if ($normKey !== '') {
+            $byName[$normKey] = $entry;
+        }
     }
 
     $affByName = [];
@@ -1066,7 +1081,12 @@ function pcc_prepare_listed_lookup(array $listedPayload): array
         if (!is_array($entry) || empty($entry['name'])) {
             continue;
         }
-        $affByName[trim((string)$entry['name'])] = $entry;
+        $rawName = trim((string)$entry['name']);
+        $affByName[$rawName] = $entry;
+        $normKey = pcc_name_lookup_key($rawName);
+        if ($normKey !== '') {
+            $affByName[$normKey] = $entry;
+        }
     }
 
     return [
@@ -1091,7 +1111,9 @@ function pcc_match_listed_winner(?string $taxId, string $companyName, array $loo
     }
 
     $baseName = pcc_normalize_company_base($companyName);
+    $normBase = pcc_name_lookup_key($baseName);
     $branchHead = pcc_extract_company_branch_head($baseName);
+    $normBranchHead = $branchHead !== null ? pcc_name_lookup_key($branchHead) : null;
 
     $byTaxId = $lookup['byTaxId'] ?? [];
     $byName = $lookup['byName'] ?? [];
@@ -1106,8 +1128,14 @@ function pcc_match_listed_winner(?string $taxId, string $companyName, array $loo
     } elseif ($baseName !== '' && isset($byName[$baseName])) {
         $direct = $byName[$baseName];
         $matchType = 'direct';
+    } elseif ($normBase !== '' && isset($byName[$normBase])) {
+        $direct = $byName[$normBase];
+        $matchType = 'direct';
     } elseif ($branchHead !== null && isset($byName[$branchHead])) {
         $direct = $byName[$branchHead];
+        $matchType = 'branch';
+    } elseif ($normBranchHead !== null && isset($byName[$normBranchHead])) {
+        $direct = $byName[$normBranchHead];
         $matchType = 'branch';
     }
 
@@ -1138,8 +1166,12 @@ function pcc_match_listed_winner(?string $taxId, string $companyName, array $loo
         $aff = $affByTaxId[$cleanId];
     } elseif ($baseName !== '' && isset($affByName[$baseName])) {
         $aff = $affByName[$baseName];
+    } elseif ($normBase !== '' && isset($affByName[$normBase])) {
+        $aff = $affByName[$normBase];
     } elseif ($branchHead !== null && isset($affByName[$branchHead])) {
         $aff = $affByName[$branchHead];
+    } elseif ($normBranchHead !== null && isset($affByName[$normBranchHead])) {
+        $aff = $affByName[$normBranchHead];
     }
 
     if (is_array($aff) && !empty($aff['parents']) && is_array($aff['parents'])) {

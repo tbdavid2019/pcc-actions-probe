@@ -84,7 +84,7 @@ if (!in_array($sourceMode, ['auto', 'direct', 'openfun'], true)) {
 $useOpenFun = ($sourceMode === 'openfun') || ($sourceMode === 'auto' && $openfunToken !== '');
 $refresh = array_key_exists('refresh', $options) || in_array(strtolower((string)($envOrNull('PCC_REFRESH') ?? '')), ['1', 'true', 'yes'], true);
 $skipListsEnv = in_array(strtolower((string)($envOrNull('PCC_SKIP_LISTS') ?? '')), ['1', 'true', 'yes'], true);
-$skipLists = array_key_exists('skip-lists', $options) || $skipListsEnv || ($useOpenFun && count($targetDates) > 14);
+$skipLists = array_key_exists('skip-lists', $options) || $skipListsEnv || ($useOpenFun && ($proxyUrl === '' || count($targetDates) > 14));
 $userAgent = trim((string)($envOrNull('FETCH_USER_AGENT') ?? 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:132.0) Gecko/20100101 Firefox/132.0'));
 
 /**
@@ -415,12 +415,15 @@ foreach ($detailDateOrder as $ymd) {
 
     $todayYmd = date('Ymd');
     $isToday = ($ymd === $todayYmd);
+    $recentRefreshCutoff = date('Ymd', strtotime('-2 days'));
+    $emptyCacheCutoff = date('Ymd', strtotime('-5 days'));
+    $isRecentWindow = ($ymd >= $recentRefreshCutoff);
     $weekdayNum = (int)date('N', strtotime($ymd));
-    $alreadyKnownEmpty = !$refresh && !$isToday && isset($emptyDatesMap[$ymd]);
+    $alreadyKnownEmpty = !$refresh && !$isRecentWindow && isset($emptyDatesMap[$ymd]);
 
     $shouldFetchOpenFun = $useOpenFun && !$alreadyKnownEmpty && (
         $refresh ||
-        $isToday ||
+        $isRecentWindow ||
         ($dayTotal > 0 ? count($pendingAll) > 0 : (!$state['list_healthy'] && count($existingTenders) === 0))
     );
 
@@ -430,12 +433,14 @@ foreach ($detailDateOrder as $ymd) {
         $shouldFetchOpenFun = false;
     }
 
+    $openfunFetchedOk = false;
+
     if ($shouldFetchOpenFun) {
         $useTokenForCall = ($openfunToken !== '');
         $apiRes = ['http_code' => 0, 'body' => '', 'error' => '', 'elapsed_ms' => 0];
         $apiDecoded = null;
 
-        for ($attempt = 0; $attempt < 3; $attempt++) {
+        for ($attempt = 0; $attempt < 4; $attempt++) {
             $queryCols = $useTokenForCall ? $openfunColumnsQuery : $openfunPublicQuery;
             $apiUrl = 'https://pcc-api.openfun.app/api/listbydate?date=' . urlencode($ymd) . $queryCols;
             $apiHeaders = $useTokenForCall ? ['Authorization: Bearer ' . $openfunToken] : [];
@@ -452,9 +457,20 @@ foreach ($detailDateOrder as $ymd) {
                 }
             }
 
-            if (in_array($apiRes['http_code'], [401, 403, 429], true)) {
+            if ($apiRes['http_code'] === 429) {
+                // Transient rate limit: back off while preserving $openfunToken (never silently downgrade to 3-col!)
+                $waitSec = 15 * ($attempt + 1);
+                if (time() + $waitSec >= $deadlineTs) {
+                    break;
+                }
+                fwrite(STDERR, "[pcc] {$ymd} OpenFun HTTP 429 rate-limited, keeping token and backing off {$waitSec}s...\n");
+                sleep($waitSec);
+                continue;
+            }
+
+            if (in_array($apiRes['http_code'], [401, 403], true)) {
                 if ($useTokenForCall) {
-                    fwrite(STDERR, "[pcc] {$ymd} token call got HTTP {$apiRes['http_code']}, switching to public 3-col OpenFun endpoint...\n");
+                    fwrite(STDERR, "[pcc] {$ymd} token call got HTTP {$apiRes['http_code']} (auth rejected), switching to public 3-col OpenFun endpoint...\n");
                     $useTokenForCall = false;
                     $openfunToken = '';
                     usleep(800 * 1000);
@@ -472,6 +488,7 @@ foreach ($detailDateOrder as $ymd) {
         }
 
         if (is_array($apiDecoded)) {
+            $openfunFetchedOk = true;
             $counts['ok']++;
             $consecutiveStops = 0;
             $records = $apiDecoded['records'];
@@ -479,21 +496,43 @@ foreach ($detailDateOrder as $ymd) {
                 unset($emptyDatesMap[$ymd]);
                 $emptyDatesDirty = true;
             }
-            if (!$isToday && count($records) === 0 && count($existingTenders) === 0) {
+            if ($ymd < $emptyCacheCutoff && count($records) === 0 && count($existingTenders) === 0) {
                 $emptyDatesMap[$ymd] = 'empty_api';
                 $emptyDatesDirty = true;
             }
+            $needsMultiEnrich = [];
             foreach ($records as $apiRec) {
                 if (!is_array($apiRec) || empty($apiRec['filename'])) {
                     continue;
                 }
                 $summary = pcc_build_summary_from_api_record($apiRec);
                 $k = $summary['filename'];
-                if (!isset($existingTenders[$k])) {
+                $prev = $existingTenders[$k] ?? null;
+
+                // Downgrade protection: never overwrite richer existing records with stripped 3-col public data
+                if (!$useTokenForCall && is_array($prev)) {
+                    $prevHasRich = ($prev['tender_method'] ?? null) !== null
+                        || ($prev['deadline'] ?? null) !== null
+                        || ($prev['bidder_count'] ?? null) !== null;
+                    if (!$prevHasRich && is_array($prev['winners'] ?? null)) {
+                        foreach ($prev['winners'] as $pw) {
+                            if (($pw['amount'] ?? 0) > 0) {
+                                $prevHasRich = true;
+                                break;
+                            }
+                        }
+                    }
+                    if ($prevHasRich) {
+                        $counts['parse_ok']++;
+                        continue;
+                    }
+                }
+
+                if ($prev === null) {
                     $dayNewlySaved++;
                     $counts['newly_saved']++;
                     $dayUpdated = true;
-                } elseif ($existingTenders[$k] !== $summary) {
+                } elseif ($prev !== $summary) {
                     $dayUpdated = true;
                 }
                 $existingTenders[$k] = $summary;
@@ -502,10 +541,72 @@ foreach ($detailDateOrder as $ymd) {
                 if (count($sampleSummaries) < 8) {
                     $sampleSummaries[] = $summary;
                 }
+
+                // Queue multi-winner awards with missing per-winner amounts (e.g. >10 bidders or joint-bid co-bidders)
+                if (
+                    $useTokenForCall
+                    && in_array((string)($summary['type'] ?? ''), ['決標公告', '更正決標公告'], true)
+                    && is_array($summary['winners'] ?? null)
+                    && count($summary['winners']) > 1
+                    && ($summary['award_amount'] ?? 0) > 0
+                    && !empty($summary['unit_id'])
+                    && !empty($summary['job_number'])
+                ) {
+                    $missingAmt = false;
+                    foreach ($summary['winners'] as $sw) {
+                        if (($sw['amount'] ?? null) === null) {
+                            $missingAmt = true;
+                            break;
+                        }
+                    }
+                    if ($missingAmt && count($needsMultiEnrich) < 15) {
+                        $needsMultiEnrich[] = $k;
+                    }
+                }
             }
-            fwrite(STDERR, "[pcc] {$ymd} OpenFun API returned " . count($records) . " records ({$apiRes['elapsed_ms']}ms)\n");
+
+            // Targeted /api/tender enrichment for multi-winner awards hitting >10 bidder slots or (共同投標廠商)N keys
+            foreach ($needsMultiEnrich as $enrichKey) {
+                if (time() >= $deadlineTs) {
+                    break;
+                }
+                $target = $existingTenders[$enrichKey] ?? null;
+                if (!is_array($target)) {
+                    continue;
+                }
+                $tUrl = 'https://pcc-api.openfun.app/api/tender?unit_id='
+                    . rawurlencode((string)$target['unit_id'])
+                    . '&job_number=' . rawurlencode((string)$target['job_number']);
+                $tRes = pcc_http_get($tUrl, $userAgent, '', null, 25, []);
+                if ($tRes['http_code'] === 200 && $tRes['body'] !== '') {
+                    $tData = json_decode($tRes['body'], true);
+                    foreach (($tData['records'] ?? []) as $tr) {
+                        if (!is_array($tr)) {
+                            continue;
+                        }
+                        if (pcc_record_key((string)($tr['filename'] ?? '')) === $enrichKey) {
+                            $tr['unit_id'] = $tr['unit_id'] ?? $target['unit_id'];
+                            $tr['unit_name'] = $tr['unit_name'] ?? $target['unit_name'];
+                            $tr['dept_name'] = $tr['dept_name'] ?? $target['dept_name'];
+                            $tr['job_number'] = $tr['job_number'] ?? $target['job_number'];
+                            $tr['budget_amount'] = $tr['budget_amount'] ?? $target['budget_amount'];
+                            $tr['award_amount'] = $tr['award_amount'] ?? $target['award_amount'];
+                            $tr['source_url'] = $tr['source_url'] ?? $target['source_url'];
+                            $enriched = pcc_build_summary_from_api_record($tr);
+                            if ($enriched !== $target) {
+                                $existingTenders[$enrichKey] = $enriched;
+                                $dayUpdated = true;
+                            }
+                            break;
+                        }
+                    }
+                }
+                usleep(350 * 1000);
+            }
+
+            fwrite(STDERR, "[pcc] {$ymd} OpenFun API returned " . count($records) . " records (multi-enriched: " . count($needsMultiEnrich) . ", {$apiRes['elapsed_ms']}ms)\n");
             if (count($detailDateOrder) > 1) {
-                usleep(max(800, min(3000, $sleepMs)) * 1000);
+                usleep(max(2500, min(5000, $sleepMs)) * 1000);
             }
         } else {
             if ($apiRes['http_code'] === 429 || $apiRes['http_code'] === 403) {
@@ -642,13 +743,16 @@ foreach ($detailDateOrder as $ymd) {
     }
 
     if ($dayTotal > 0 || count($existingTenders) > 0) {
+        $isComplete = $dayTotal > 0
+            ? count($existingTenders) >= $dayTotal
+            : ($useOpenFun && !$isToday && ($openfunFetchedOk || count($existingTenders) > 0));
         $dateManifestUpdates[$ymd] = [
             'roc_date' => $state['roc_date'],
             'list_publish_count' => count($state['publish_links']),
             'list_unpublish_count' => count($state['unpublish_links']),
             'list_total' => $dayTotal,
             'parsed_count' => count($existingTenders),
-            'complete' => $dayTotal > 0 && count($existingTenders) >= $dayTotal,
+            'complete' => $isComplete,
             'list_file' => is_file($listFile) ? $listFile : null,
             'data_file' => is_file($tenderFile) ? $tenderFile : null,
         ];
@@ -698,7 +802,16 @@ foreach ($listResultsByDate as $lr) {
     }
 }
 
-if (!$anyListOk && !$skipLists) {
+if ($useOpenFun) {
+    $verdict = ($okCount > 0 && $counts['blocked'] === 0 && $counts['http_error'] === 0 && !$stoppedEarly)
+        ? 'OPENFUN_API_COMPLETE'
+        : ($attempted === 0 ? 'ALREADY_COMPLETE' : 'OPENFUN_API_PARTIAL');
+    $verdictText = $verdict === 'OPENFUN_API_COMPLETE'
+        ? '已透過 OpenFun PCC-API (`listbydate`) 完整同步目標日期標案摘要至 data/。'
+        : ($verdict === 'ALREADY_COMPLETE'
+            ? '目標日期的標案摘要已全部累積完成，無待補筆數。'
+            : 'OpenFun PCC-API 同步部分成功或提前中止（已將進度存入 data/，重跑即可續補）。');
+} elseif (!$anyListOk && !$skipLists) {
     $verdict = 'BLOCKED_AT_LIST';
     $verdictText = '列表頁即遭封鎖或無法存取：GitHub Actions 直連不可行，需改用台灣 Proxy、Self-hosted Runner，或改走 OpenFun PCC-API。';
 } elseif (!$skipLists && $totalDayRecordsAllDates === 0) {
@@ -707,13 +820,6 @@ if (!$anyListOk && !$skipLists) {
 } elseif ($attempted === 0 && $totalPendingAllDates === 0) {
     $verdict = 'ALREADY_COMPLETE';
     $verdictText = '目標日期的列表與標案摘要已全部累積完成，無待補筆數。';
-} elseif ($useOpenFun) {
-    $verdict = ($okCount > 0 && $counts['blocked'] === 0 && $counts['http_error'] === 0 && !$stoppedEarly)
-        ? 'OPENFUN_API_COMPLETE'
-        : 'OPENFUN_API_PARTIAL';
-    $verdictText = $verdict === 'OPENFUN_API_COMPLETE'
-        ? '已透過 OpenFun PCC-API (`listbydate`) 完整同步目標日期標案摘要至 data/。'
-        : 'OpenFun PCC-API 同步部分成功或提前中止（已將進度存入 data/，重跑即可續補）。';
 } elseif ($successRate >= 85.0 && $counts['captcha'] === 0 && $counts['blocked'] === 0) {
     $verdict = 'DIRECT_VIABLE';
     $verdictText = '直連可行！列表與抽樣詳細頁皆無觸發封鎖或驗證碼，已成功將解析後摘要寫入 data/ 並可持續增量累積。';

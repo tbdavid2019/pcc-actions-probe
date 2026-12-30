@@ -47,27 +47,34 @@ if (is_file($outFile)) {
     }
 }
 
-$byTaxId = is_array($existing['byTaxId'] ?? null) ? $existing['byTaxId'] : [];
+$existingByTaxId = is_array($existing['byTaxId'] ?? null) ? $existing['byTaxId'] : [];
 $affiliatedByTaxId = is_array($existing['affiliatedByTaxId'] ?? null) ? $existing['affiliatedByTaxId'] : [];
+
+$freshByTaxId = [];
+$fetchedTcn = false;
+$fetchedTwse = false;
+$fetchedTpex = false;
 
 // 1. Primary source: taiwan-company-network static API (includes listed companies + group subsidiaries)
 $tcn = pcc_sync_fetch_json('https://taiwan-company-network.david888.com/api/v1/listed-by-tax-id.json', 30);
-if (is_array($tcn) && is_array($tcn['byTaxId'] ?? null)) {
+if (is_array($tcn) && is_array($tcn['byTaxId'] ?? null) && count($tcn['byTaxId']) > 0) {
+    $fetchedTcn = true;
     foreach ($tcn['byTaxId'] as $taxId => $entry) {
         if (!preg_match('/^\d{8}$/', (string)$taxId) || !is_array($entry)) {
             continue;
         }
-        $byTaxId[$taxId] = $entry;
+        $freshByTaxId[$taxId] = $entry;
     }
     if (is_array($tcn['affiliatedByTaxId'] ?? null)) {
         $affiliatedByTaxId = $tcn['affiliatedByTaxId'];
     }
-    fwrite(STDERR, "[listed] Loaded " . count($byTaxId) . " listed + " . count($affiliatedByTaxId) . " subsidiaries from taiwan-company-network\n");
+    fwrite(STDERR, "[listed] Loaded " . count($freshByTaxId) . " listed + " . count($affiliatedByTaxId) . " subsidiaries from taiwan-company-network\n");
 }
 
-// 2. Fallback / supplement directly from TWSE & TPEx OpenAPI (covers any new or edge tax IDs)
+// 2. Authoritative supplement / market-transfer update from TWSE & TPEx OpenAPI
 $twse = pcc_sync_fetch_json('https://openapi.twse.com.tw/v1/opendata/t187ap03_L', 25);
-if (is_array($twse)) {
+if (is_array($twse) && count($twse) > 0) {
+    $fetchedTwse = true;
     $added = 0;
     foreach ($twse as $row) {
         if (!is_array($row)) {
@@ -81,26 +88,25 @@ if (is_array($twse)) {
             continue;
         }
         $taxId = str_pad($rawId, 8, '0', STR_PAD_LEFT);
-        if (!isset($byTaxId[$taxId])) {
-            $byTaxId[$taxId] = [
-                'tax_id' => $taxId,
-                'code' => $code,
-                'market' => 'TWSE',
-                'symbol' => "{$code}.TW",
-                'alias' => $alias !== '' ? $alias : null,
-                'name' => $name,
-                'webUrl' => 'https://taiwan-company-network.david888.com/graph?company=' . rawurlencode($name),
-            ];
+        if (!isset($freshByTaxId[$taxId])) {
             $added++;
-        } elseif (empty($byTaxId[$taxId]['alias']) && $alias !== '') {
-            $byTaxId[$taxId]['alias'] = $alias;
         }
+        $freshByTaxId[$taxId] = [
+            'tax_id' => $taxId,
+            'code' => $code,
+            'market' => 'TWSE',
+            'symbol' => "{$code}.TW",
+            'alias' => $alias !== '' ? $alias : ($freshByTaxId[$taxId]['alias'] ?? null),
+            'name' => $name,
+            'webUrl' => $freshByTaxId[$taxId]['webUrl'] ?? ('https://taiwan-company-network.david888.com/graph?company=' . rawurlencode($name)),
+        ];
     }
-    fwrite(STDERR, "[listed] TWSE OpenAPI synced (+{$added} entries)\n");
+    fwrite(STDERR, "[listed] TWSE OpenAPI synced (+{$added} new)\n");
 }
 
 $tpex = pcc_sync_fetch_json('https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap03_O', 25);
-if (is_array($tpex)) {
+if (is_array($tpex) && count($tpex) > 0) {
+    $fetchedTpex = true;
     $added = 0;
     foreach ($tpex as $row) {
         if (!is_array($row)) {
@@ -114,22 +120,30 @@ if (is_array($tpex)) {
             continue;
         }
         $taxId = str_pad($rawId, 8, '0', STR_PAD_LEFT);
-        if (!isset($byTaxId[$taxId])) {
-            $byTaxId[$taxId] = [
-                'tax_id' => $taxId,
-                'code' => $code,
-                'market' => 'TPEx',
-                'symbol' => "{$code}.TWO",
-                'alias' => $alias !== '' ? $alias : null,
-                'name' => $name,
-                'webUrl' => 'https://taiwan-company-network.david888.com/graph?company=' . rawurlencode($name),
-            ];
+        if (!isset($freshByTaxId[$taxId])) {
             $added++;
-        } elseif (empty($byTaxId[$taxId]['alias']) && $alias !== '') {
-            $byTaxId[$taxId]['alias'] = $alias;
         }
+        $freshByTaxId[$taxId] = [
+            'tax_id' => $taxId,
+            'code' => $code,
+            'market' => 'TPEx',
+            'symbol' => "{$code}.TWO",
+            'alias' => $alias !== '' ? $alias : ($freshByTaxId[$taxId]['alias'] ?? null),
+            'name' => $name,
+            'webUrl' => $freshByTaxId[$taxId]['webUrl'] ?? ('https://taiwan-company-network.david888.com/graph?company=' . rawurlencode($name)),
+        ];
     }
-    fwrite(STDERR, "[listed] TPEx OpenAPI synced (+{$added} entries)\n");
+    fwrite(STDERR, "[listed] TPEx OpenAPI synced (+{$added} new)\n");
+}
+
+// Only prune stale/delisted entries when authoritative fresh data succeeded; otherwise merge onto existing
+if ($fetchedTcn || ($fetchedTwse && $fetchedTpex)) {
+    $byTaxId = $freshByTaxId;
+} else {
+    $byTaxId = $existingByTaxId;
+    foreach ($freshByTaxId as $k => $v) {
+        $byTaxId[$k] = $v;
+    }
 }
 
 ksort($byTaxId, SORT_STRING);

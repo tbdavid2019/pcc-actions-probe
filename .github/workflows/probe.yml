@@ -58,6 +58,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: pcc-data-pipeline
+  cancel-in-progress: false
+
 jobs:
   collect-pcc-data:
     runs-on: ubuntu-latest
@@ -96,6 +100,9 @@ jobs:
             --out=probe-report.json \
             --summary=probe-summary.md
 
+      - name: Sync TWSE/TPEx listed company tax-ID index
+        run: php scripts/sync_listed_companies.php --data-dir=data || true
+
       - name: Commit updated PCC raw data to main
         id: commit_raw
         run: |
@@ -107,14 +114,10 @@ jobs:
             echo "data_changed=false" >> "$GITHUB_OUTPUT"
           else
             git commit -m "Auto-update PCC data [skip ci]"
-            git pull --rebase origin main || true
+            git pull --rebase origin main
             git push origin HEAD:main
             echo "data_changed=true" >> "$GITHUB_OUTPUT"
           fi
-
-      - name: Sync TWSE/TPEx listed company tax-ID index
-        if: steps.commit_raw.outputs.data_changed == 'true' || github.event_name == 'workflow_dispatch'
-        run: php scripts/sync_listed_companies.php --data-dir=data || true
 
       - name: Build company win-rate & competitive intelligence shards
         if: steps.commit_raw.outputs.data_changed == 'true' || github.event_name == 'workflow_dispatch'
