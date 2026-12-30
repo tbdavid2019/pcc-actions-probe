@@ -70,8 +70,10 @@ $recentFileCutoff = max(0, count($files) - 25);
 // Step 1: Load and deduplicate competitive award tenders by (unit_id, job_number), keeping latest notice
 // Only retain solicitations from the most recent ~25 files to bound memory.
 $dedupedAwards = [];
+$dedupedAwardRev = [];
 $solicitationMap = [];
 $closedKeys = [];
+$dailyNoticeStats = [];
 $totalRecords = 0;
 $datesSeen = [];
 
@@ -97,10 +99,14 @@ foreach ($files as $fileIdx => $file) {
         }
         $totalRecords++;
         $ymd = (string)($row['date'] ?? '');
+        $type = (string)($row['type'] ?? '');
         if ($ymd !== '') {
             $datesSeen[$ymd] = true;
+            if (!isset($dailyNoticeStats[$ymd])) {
+                $dailyNoticeStats[$ymd] = ['tot' => 0, 'sol' => 0, 'fail' => 0];
+            }
+            $dailyNoticeStats[$ymd]['tot']++;
         }
-        $type = (string)($row['type'] ?? '');
         $unitId = trim((string)($row['unit_id'] ?? ''));
         $jobNum = trim((string)($row['job_number'] ?? ''));
         $dedupKey = ($unitId !== '' && $jobNum !== '')
@@ -111,9 +117,17 @@ foreach ($files as $fileIdx => $file) {
             if (!isset($closedKeys[$dedupKey]) || strcmp($ymd, $closedKeys[$dedupKey]) > 0) {
                 $closedKeys[$dedupKey] = $ymd;
             }
-        } elseif ($collectSolicitations && pcc_is_solicitation_type($type)) {
-            if (!isset($solicitationMap[$dedupKey]) || strcmp($ymd, (string)$solicitationMap[$dedupKey]['date']) >= 0) {
-                $solicitationMap[$dedupKey] = $row;
+            if ($ymd !== '' && in_array($type, ['無法決標公告', '更正無法決標公告'], true)) {
+                $dailyNoticeStats[$ymd]['fail']++;
+            }
+        } elseif (pcc_is_solicitation_type($type)) {
+            if ($ymd !== '') {
+                $dailyNoticeStats[$ymd]['sol']++;
+            }
+            if ($collectSolicitations) {
+                if (!isset($solicitationMap[$dedupKey]) || strcmp($ymd, (string)$solicitationMap[$dedupKey]['date']) >= 0) {
+                    $solicitationMap[$dedupKey] = $row;
+                }
             }
         }
 
@@ -558,7 +572,408 @@ $recentAwardsPayload = json_encode([
 ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
 pcc_atomic_write("{$intelRoot}/recent_awards.json.gz", gzencode($recentAwardsPayload ?: '{}', 6));
 
+// Build Market Analytics Dashboard dataset (full multi-year daily series + per-window deep breakdowns)
+$dash30Set = array_flip(array_slice($awardDatesDesc, 0, 30));
+$dash90Set = array_flip(array_slice($awardDatesDesc, 0, 90));
+
+$dashCatKey = static function (?string $cat, ?string $catRaw): string {
+    $c = trim((string)$cat);
+    $r = trim((string)$catRaw);
+    if ($c === '工程類' || str_starts_with($r, '工程')) {
+        return 'eng';
+    }
+    if ($c === '財物類' || str_starts_with($r, '財物')) {
+        return 'goods';
+    }
+    if ($c === '勞務類' || str_starts_with($r, '勞務')) {
+        return 'svc';
+    }
+    return 'other';
+};
+
+$dashAwardMethod = static function (?string $m): string {
+    $s = trim((string)$m);
+    if ($s === '') {
+        return '其他／未載明';
+    }
+    if (mb_strpos($s, '準用最有利標') !== false) {
+        return '準用最有利標';
+    }
+    if (mb_strpos($s, '最有利標精神') !== false) {
+        return '取最有利標精神';
+    }
+    if (mb_strpos($s, '最有利標') !== false) {
+        return '最有利標';
+    }
+    if (mb_strpos($s, '最低標') !== false) {
+        return '最低標';
+    }
+    if (mb_strpos($s, '最高標') !== false) {
+        return '最高標';
+    }
+    return '其他／未載明';
+};
+
+$dashAmountBucket = static function (?int $amt): string {
+    if ($amt === null || $amt <= 0) {
+        return 'undisclosed';
+    }
+    if ($amt < 1000000) {
+        return 'lt_1m';
+    }
+    if ($amt < 10000000) {
+        return '1m_10m';
+    }
+    if ($amt < 50000000) {
+        return '10m_50m';
+    }
+    if ($amt < 200000000) {
+        return '50m_200m';
+    }
+    return 'ge_200m';
+};
+
+$dashBidderBucket = static function (int $cnt): ?string {
+    if ($cnt <= 0) {
+        return null;
+    }
+    if ($cnt === 1) {
+        return '1';
+    }
+    if ($cnt === 2) {
+        return '2';
+    }
+    if ($cnt === 3) {
+        return '3';
+    }
+    if ($cnt <= 5) {
+        return '4_5';
+    }
+    return '6_plus';
+};
+
+$makeEmptyWindow = static function (): array {
+    return [
+        'methods' => [],
+        'amount_buckets' => [
+            'lt_1m' => ['id' => 'lt_1m', 'label' => '< 100 萬', 'count' => 0, 'amount' => 0],
+            '1m_10m' => ['id' => '1m_10m', 'label' => '100 萬–1,000 萬', 'count' => 0, 'amount' => 0],
+            '10m_50m' => ['id' => '10m_50m', 'label' => '1,000 萬–5,000 萬', 'count' => 0, 'amount' => 0],
+            '50m_200m' => ['id' => '50m_200m', 'label' => '5,000 萬–2 億', 'count' => 0, 'amount' => 0],
+            'ge_200m' => ['id' => 'ge_200m', 'label' => '≥ 2 億（巨額）', 'count' => 0, 'amount' => 0],
+            'undisclosed' => ['id' => 'undisclosed', 'label' => '未公開金額', 'count' => 0, 'amount' => 0],
+        ],
+        'bidder_buckets' => [
+            '1' => ['id' => '1', 'label' => '1 家（獨家）', 'count' => 0, 'amount' => 0, 'fr_sum' => 0.0, 'fr_cnt' => 0],
+            '2' => ['id' => '2', 'label' => '2 家', 'count' => 0, 'amount' => 0, 'fr_sum' => 0.0, 'fr_cnt' => 0],
+            '3' => ['id' => '3', 'label' => '3 家', 'count' => 0, 'amount' => 0, 'fr_sum' => 0.0, 'fr_cnt' => 0],
+            '4_5' => ['id' => '4_5', 'label' => '4–5 家', 'count' => 0, 'amount' => 0, 'fr_sum' => 0.0, 'fr_cnt' => 0],
+            '6_plus' => ['id' => '6_plus', 'label' => '6 家以上', 'count' => 0, 'amount' => 0, 'fr_sum' => 0.0, 'fr_cnt' => 0],
+        ],
+        'agencies' => [],
+        'top_awards' => [],
+        'top_min' => 0,
+    ];
+};
+
+$dashDailyMap = [];
+foreach ($dateKeys as $dKey) {
+    $dStr = (string)$dKey;
+    $dtObj = DateTimeImmutable::createFromFormat('Ymd', $dStr);
+    $dow = $dtObj ? (int)$dtObj->format('N') : 0;
+    $ns = $dailyNoticeStats[$dStr] ?? ['tot' => 0, 'sol' => 0, 'fail' => 0];
+    $dashDailyMap[$dStr] = [
+        'd' => $dStr,
+        'dow' => $dow,
+        'tot' => (int)$ns['tot'],
+        'sol' => (int)$ns['sol'],
+        'aw' => 0,
+        'fail' => (int)$ns['fail'],
+        'amt' => 0,
+        'eng' => [0, 0],
+        'goods' => [0, 0],
+        'svc' => [0, 0],
+        'other' => [0, 0],
+        'single' => 0,
+        'comp' => 0,
+        'fr_sum' => 0.0,
+        'fr_cnt' => 0,
+        'max_a' => 0,
+    ];
+}
+
+$dashYearsSet = [];
+$dashWindows = [
+    '30d' => $makeEmptyWindow(),
+    '90d' => $makeEmptyWindow(),
+    'all' => $makeEmptyWindow(),
+];
+
+foreach ($dedupedAwards as $row) {
+    $ymd = (string)($row['date'] ?? '');
+    if ($ymd === '' || !isset($dashDailyMap[$ymd])) {
+        continue;
+    }
+    $year = substr($ymd, 0, 4);
+    if (preg_match('/^\d{4}$/', $year)) {
+        $dashYearsSet[$year] = true;
+        if (!isset($dashWindows[$year])) {
+            $dashWindows[$year] = $makeEmptyWindow();
+        }
+    }
+
+    $catK = $dashCatKey($row['category'] ?? null, $row['category_raw'] ?? null);
+    $amt = isset($row['award_amount']) && $row['award_amount'] !== null && (int)$row['award_amount'] > 0
+        ? (int)$row['award_amount']
+        : null;
+    $amtVal = $amt ?? 0;
+    $bottom = isset($row['bottom_price']) && $row['bottom_price'] !== null && (int)$row['bottom_price'] > 0
+        ? (int)$row['bottom_price']
+        : null;
+    $floorRatio = null;
+    if ($bottom !== null && $amt !== null) {
+        $fr = ($amt / $bottom) * 100.0;
+        if ($fr >= 10.0 && $fr <= 200.0) {
+            $floorRatio = $fr;
+        }
+    }
+
+    $biddersArr = is_array($row['bidders'] ?? null) ? $row['bidders'] : [];
+    $bidderCnt = isset($row['bidder_count']) && $row['bidder_count'] !== null
+        ? (int)$row['bidder_count']
+        : count($biddersArr);
+    $isSingle = ($bidderCnt === 1);
+    $hasComp = ($bidderCnt > 0);
+
+    $dd = &$dashDailyMap[$ymd];
+    $dd['aw']++;
+    $dd['amt'] += $amtVal;
+    $dd[$catK][0]++;
+    $dd[$catK][1] += $amtVal;
+    if ($hasComp) {
+        $dd['comp']++;
+        if ($isSingle) {
+            $dd['single']++;
+        }
+    }
+    if ($floorRatio !== null) {
+        $dd['fr_sum'] += $floorRatio;
+        $dd['fr_cnt']++;
+    }
+    if ($amtVal > $dd['max_a']) {
+        $dd['max_a'] = $amtVal;
+    }
+    unset($dd);
+
+    $methodLabel = $dashAwardMethod($row['award_method'] ?? null);
+    $amtBucket = $dashAmountBucket($amt);
+    $bidBucket = $dashBidderBucket($bidderCnt);
+    $unitId = trim((string)($row['unit_id'] ?? ''));
+    $unitName = trim((string)($row['unit_name'] ?? ''));
+    $agKey = $unitId !== '' ? $unitId : $unitName;
+
+    $targetWins = ['all'];
+    if (isset($dashWindows[$year])) {
+        $targetWins[] = $year;
+    }
+    if (isset($dash30Set[$ymd])) {
+        $targetWins[] = '30d';
+    }
+    if (isset($dash90Set[$ymd])) {
+        $targetWins[] = '90d';
+    }
+
+    $winnerNamesCache = null;
+    foreach ($targetWins as $wk) {
+        $w = &$dashWindows[$wk];
+
+        if (!isset($w['methods'][$methodLabel])) {
+            $w['methods'][$methodLabel] = [
+                'name' => $methodLabel,
+                'count' => 0,
+                'amount' => 0,
+                'single_cnt' => 0,
+                'comp_cnt' => 0,
+                'fr_sum' => 0.0,
+                'fr_cnt' => 0,
+            ];
+        }
+        $w['methods'][$methodLabel]['count']++;
+        $w['methods'][$methodLabel]['amount'] += $amtVal;
+        if ($hasComp) {
+            $w['methods'][$methodLabel]['comp_cnt']++;
+            if ($isSingle) {
+                $w['methods'][$methodLabel]['single_cnt']++;
+            }
+        }
+        if ($floorRatio !== null) {
+            $w['methods'][$methodLabel]['fr_sum'] += $floorRatio;
+            $w['methods'][$methodLabel]['fr_cnt']++;
+        }
+
+        $w['amount_buckets'][$amtBucket]['count']++;
+        $w['amount_buckets'][$amtBucket]['amount'] += $amtVal;
+
+        if ($bidBucket !== null) {
+            $w['bidder_buckets'][$bidBucket]['count']++;
+            $w['bidder_buckets'][$bidBucket]['amount'] += $amtVal;
+            if ($floorRatio !== null) {
+                $w['bidder_buckets'][$bidBucket]['fr_sum'] += $floorRatio;
+                $w['bidder_buckets'][$bidBucket]['fr_cnt']++;
+            }
+        }
+
+        if ($agKey !== '') {
+            if (!isset($w['agencies'][$agKey])) {
+                $w['agencies'][$agKey] = [
+                    'unit_id' => $unitId ?: null,
+                    'unit_name' => $unitName ?: $unitId,
+                    'count' => 0,
+                    'amount' => 0,
+                    'eng' => 0,
+                    'goods' => 0,
+                    'svc' => 0,
+                    'single_cnt' => 0,
+                    'comp_cnt' => 0,
+                ];
+            }
+            $w['agencies'][$agKey]['count']++;
+            $w['agencies'][$agKey]['amount'] += $amtVal;
+            if ($catK === 'eng' || $catK === 'goods' || $catK === 'svc') {
+                $w['agencies'][$agKey][$catK] += $amtVal;
+            }
+            if ($hasComp) {
+                $w['agencies'][$agKey]['comp_cnt']++;
+                if ($isSingle) {
+                    $w['agencies'][$agKey]['single_cnt']++;
+                }
+            }
+        }
+
+        if ($amtVal > 0 && (count($w['top_awards']) < 15 || $amtVal > $w['top_min'])) {
+            if ($winnerNamesCache === null) {
+                $winnerNamesCache = [];
+                $wSrc = is_array($row['winners'] ?? null) && !empty($row['winners'])
+                    ? $row['winners']
+                    : array_filter($biddersArr, static fn($b) => ($b['role'] ?? '') === 'winner');
+                foreach ($wSrc as $wn) {
+                    $nm = trim((string)($wn['company_name'] ?? ''));
+                    if ($nm !== '' && !in_array($nm, $winnerNamesCache, true)) {
+                        $winnerNamesCache[] = $nm;
+                        if (count($winnerNamesCache) >= 3) {
+                            break;
+                        }
+                    }
+                }
+            }
+            $w['top_awards'][] = [
+                'date' => $ymd,
+                'title' => (string)($row['title'] ?? ''),
+                'unit_name' => $unitName,
+                'category' => (string)($row['category'] ?? '其他'),
+                'amount' => $amtVal,
+                'award_method' => $methodLabel,
+                'bidder_count' => $bidderCnt > 0 ? $bidderCnt : null,
+                'winners' => $winnerNamesCache,
+                'source_url' => $row['source_url'] ?? null,
+            ];
+            if (count($w['top_awards']) > 30) {
+                usort($w['top_awards'], static fn(array $a, array $b): int => $b['amount'] <=> $a['amount']);
+                $w['top_awards'] = array_slice($w['top_awards'], 0, 15);
+                $w['top_min'] = $w['top_awards'][14]['amount'];
+            }
+        }
+        unset($w);
+    }
+}
+
+$dashDailyOut = [];
+foreach ($dashDailyMap as $dd) {
+    $dd['fr_sum'] = round((float)$dd['fr_sum'], 1);
+    $dashDailyOut[] = $dd;
+}
+
+$dashYears = array_map('strval', array_keys($dashYearsSet));
+rsort($dashYears, SORT_STRING);
+
+$dashBreakdownsOut = [];
+foreach ($dashWindows as $wk => $w) {
+    $methodsOut = [];
+    foreach ($w['methods'] as $m) {
+        $methodsOut[] = [
+            'name' => $m['name'],
+            'count' => $m['count'],
+            'amount' => $m['amount'],
+            'single_rate' => $m['comp_cnt'] > 0 ? round(($m['single_cnt'] / $m['comp_cnt']) * 100, 1) : null,
+            'floor_avg' => $m['fr_cnt'] > 0 ? round($m['fr_sum'] / $m['fr_cnt'], 2) : null,
+            'floor_cnt' => $m['fr_cnt'],
+        ];
+    }
+    usort($methodsOut, static fn(array $a, array $b): int => $b['amount'] <=> $a['amount']);
+
+    $bidderOut = [];
+    foreach ($w['bidder_buckets'] as $bb) {
+        $bidderOut[] = [
+            'id' => $bb['id'],
+            'label' => $bb['label'],
+            'count' => $bb['count'],
+            'amount' => $bb['amount'],
+            'floor_avg' => $bb['fr_cnt'] > 0 ? round($bb['fr_sum'] / $bb['fr_cnt'], 2) : null,
+            'floor_cnt' => $bb['fr_cnt'],
+        ];
+    }
+
+    $agList = array_values($w['agencies']);
+    usort($agList, static fn(array $a, array $b): int => $b['amount'] <=> $a['amount']);
+    $topAgenciesOut = [];
+    foreach (array_slice($agList, 0, 15) as $ag) {
+        $topAgenciesOut[] = [
+            'unit_id' => $ag['unit_id'],
+            'unit_name' => $ag['unit_name'],
+            'count' => $ag['count'],
+            'amount' => $ag['amount'],
+            'eng' => $ag['eng'],
+            'goods' => $ag['goods'],
+            'svc' => $ag['svc'],
+            'single_rate' => $ag['comp_cnt'] > 0 ? round(($ag['single_cnt'] / $ag['comp_cnt']) * 100, 1) : null,
+        ];
+    }
+
+    usort($w['top_awards'], static fn(array $a, array $b): int => $b['amount'] <=> $a['amount']);
+    $topAwardsOut = array_slice($w['top_awards'], 0, 15);
+
+    $dashBreakdownsOut[(string)$wk] = [
+        'award_methods' => $methodsOut,
+        'amount_buckets' => array_values($w['amount_buckets']),
+        'bidder_buckets' => $bidderOut,
+        'top_agencies' => $topAgenciesOut,
+        'top_awards' => $topAwardsOut,
+    ];
+}
+
+$marketDashboardPayload = json_encode([
+    'schema_version' => 1,
+    'generated_at' => date('c'),
+    'date_range' => [
+        'from' => $dateKeys ? $dateKeys[0] : null,
+        'to' => $dateKeys ? $dateKeys[count($dateKeys) - 1] : null,
+        'total_dates' => count($dashDailyOut),
+    ],
+    'years' => $dashYears,
+    'daily' => $dashDailyOut,
+    'breakdowns' => $dashBreakdownsOut,
+], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+pcc_atomic_write("{$intelRoot}/market_dashboard.json.gz", gzencode($marketDashboardPayload ?: '{}', 6));
+
 unset(
+    $dash30Set,
+    $dash90Set,
+    $dashDailyMap,
+    $dashDailyOut,
+    $dashWindows,
+    $dashBreakdownsOut,
+    $marketDashboardPayload,
+    $dailyNoticeStats,
     $listedPayload,
     $listedLookup,
     $awardDatesSeen,
@@ -1007,6 +1422,7 @@ $summary = [
         'daily_awards_today' => 'daily_awards_today.json',
         'recent_listed_awards' => 'recent_listed_awards.json',
         'recent_awards' => 'recent_awards.json.gz',
+        'market_dashboard' => 'market_dashboard.json.gz',
         'listed_companies' => 'listed_companies.json',
         'open_tenders' => 'open_tenders.json.gz',
         'search_index' => 'search_index.json.gz',
