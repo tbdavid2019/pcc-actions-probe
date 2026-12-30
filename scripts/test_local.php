@@ -205,6 +205,51 @@ assert_same('5212.TWO', $mSub['stock_symbol'], 'Subsidiary parent stock symbol')
 $mNone = pcc_match_listed_winner('12345678', '一般未上市有限公司', $listedLookup);
 assert_same(false, $mNone['is_listed_group'], 'Unlisted company remains unlisted');
 
+// Multi-winner split award amount extraction (e.g. Taipower cable tender with 投標廠商N:決標金額)
+$multiApiRec = [
+    'date' => '20261230',
+    'filename' => 'BDM-1-71385183.xml',
+    'award_amount' => 4496371950,
+    'brief' => [
+        'type' => '決標公告',
+        'title' => '161kV交連PE電纜及附屬器材',
+        'companies' => [
+            'id_key' => [
+                '35412204' => ['投標廠商:投標廠商7:廠商代碼'],
+                '23206102' => ['投標廠商:投標廠商5:廠商代碼'],
+            ],
+            'name_key' => [
+                '華新麗華股份有限公司' => ['投標廠商:投標廠商7:廠商名稱', '決標品項:第9品項:得標廠商1:得標廠商'],
+                '合機電線電纜股份有限公司' => ['投標廠商:投標廠商5:廠商名稱', '決標品項:第6品項:得標廠商1:得標廠商'],
+            ],
+        ],
+    ],
+    'detail' => [
+        '投標廠商:投標廠商7:決標金額' => '3,080,927,850元',
+        '投標廠商:投標廠商5:決標金額' => '1,415,444,100元',
+    ],
+];
+$multiSummary = pcc_build_summary_from_api_record($multiApiRec);
+$multiById = [];
+foreach ($multiSummary['winners'] as $mw) {
+    $multiById[$mw['company_id']] = $mw['amount'];
+}
+assert_same(3080927850, $multiById['35412204'] ?? null, 'Winner 7 gets individual 決標金額');
+assert_same(1415444100, $multiById['23206102'] ?? null, 'Winner 5 gets individual 決標金額');
+
+// Double-counting protection when unsplit joint tender repeats full total on every winner
+$unsplitApiRec = $multiApiRec;
+$unsplitApiRec['award_amount'] = 10000000;
+$unsplitApiRec['detail'] = [
+    '投標廠商:投標廠商7:決標金額' => '10,000,000元',
+    '投標廠商:投標廠商5:決標金額' => '10,000,000元',
+];
+$unsplitSummary = pcc_build_summary_from_api_record($unsplitApiRec);
+foreach ($unsplitSummary['winners'] as $uw) {
+    assert_same(null, $uw['amount'], 'Unsplit duplicate joint amounts are cleared to null');
+}
+assert_same(true, count(pcc_openfun_columns()) <= 30, 'OpenFun columns stay within 30-column token limit');
+
 // Cleanup temp directory
 exec('rm -rf ' . escapeshellarg($tmpDir));
 

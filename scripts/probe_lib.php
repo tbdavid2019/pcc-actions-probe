@@ -345,7 +345,7 @@ function pcc_normalize_category(?string $raw): ?string
 }
 
 /**
- * Columns requested from OpenFun /api/listbydate (17 columns, within 30-column token limit).
+ * Columns requested from OpenFun /api/listbydate (29 columns, within 30-column token limit).
  *
  * @return string[]
  */
@@ -360,7 +360,17 @@ function pcc_openfun_columns(): array
         '決標資料:底價金額是否公開',
         '決標品項:第1品項:底價金額',
         '投標廠商:投標廠商家數',
-        '決標品項:第1品項:得標廠商1:得標廠商原始投標金額',
+        '投標廠商:投標廠商1:決標金額',
+        '投標廠商:投標廠商2:決標金額',
+        '投標廠商:投標廠商3:決標金額',
+        '投標廠商:投標廠商4:決標金額',
+        '投標廠商:投標廠商5:決標金額',
+        '投標廠商:投標廠商6:決標金額',
+        '投標廠商:投標廠商7:決標金額',
+        '投標廠商:投標廠商8:決標金額',
+        '投標廠商:投標廠商9:決標金額',
+        '投標廠商:投標廠商10:決標金額',
+        '決標品項:第1品項:得標廠商1:決標金額',
         '決標品項:第1品項:得標廠商1:評選序位或總評分',
         '決標品項:第1品項:未得標廠商1:未得標原因',
         '決標品項:第1品項:未得標廠商1:評選序位或總評分',
@@ -426,6 +436,7 @@ function pcc_build_summary_record(stdClass $parsed, string $ymd, string $filenam
     $bidderCount = is_numeric($bidderCountRaw) ? (int)$bidderCountRaw : null;
 
     $nameToId = [];
+    $bidderAwardAmt = [];
     $biddersMap = [];
     foreach ($parsed as $k => $v) {
         if (!is_scalar($v) || trim((string)$v) === '') {
@@ -437,6 +448,13 @@ function pcc_build_summary_record(stdClass $parsed, string $ymd, string $filenam
             $cid = property_exists($parsed, $idKey) ? trim((string)$parsed->{$idKey}) : '';
             if ($cid !== '') {
                 $nameToId[$val] = $cid;
+            }
+            $amtKey = "投標廠商:{$m[1]}:決標金額";
+            if (property_exists($parsed, $amtKey)) {
+                $parsedAmt = EntityData::parseAmount($parsed->{$amtKey});
+                if ($parsedAmt !== null && $parsedAmt > 0) {
+                    $bidderAwardAmt[$val] = $parsedAmt;
+                }
             }
             if (!isset($biddersMap[$val])) {
                 $biddersMap[$val] = [
@@ -450,6 +468,34 @@ function pcc_build_summary_record(stdClass $parsed, string $ymd, string $filenam
             }
         }
     }
+
+    // Fallback to 投標廠商N:決標金額 when EntityData::extractStat left winner amount null,
+    // and guard against unsplit joint tenders where every co-bidder repeats the full total.
+    $winnerList = $stat['winners'];
+    foreach ($winnerList as &$wRef) {
+        $wn = $wRef['company_name'];
+        if (($wRef['amount'] === null || $wRef['amount'] <= 0) && isset($bidderAwardAmt[$wn])) {
+            $wRef['amount'] = $bidderAwardAmt[$wn];
+        }
+    }
+    unset($wRef);
+    if (count($winnerList) > 1 && ($stat['award_amount'] ?? 0) > 0) {
+        $sumAmt = 0;
+        $posCount = 0;
+        foreach ($winnerList as $wChk) {
+            if (($wChk['amount'] ?? 0) > 0) {
+                $sumAmt += (int)$wChk['amount'];
+                $posCount++;
+            }
+        }
+        if ($posCount > 1 && $sumAmt > (int)round(((int)$stat['award_amount']) * 1.05)) {
+            foreach ($winnerList as &$wClr) {
+                $wClr['amount'] = null;
+            }
+            unset($wClr);
+        }
+    }
+    $stat['winners'] = $winnerList;
 
     foreach ($stat['winners'] as $w) {
         $wn = $w['company_name'];
@@ -547,6 +593,9 @@ function pcc_build_summary_from_api_record(array $apiRecord): array
     }
 
     $nameToId = [];
+    $bidderAwardAmt = [];
+    $itemAwardAmt = [];
+    $winnerScoreMap = [];
     $winnerNames = [];
     $loserMeta = [];
     $allCompanyNames = [];
@@ -565,8 +614,22 @@ function pcc_build_summary_from_api_record(array $apiRecord): array
                 if (isset($prefixToId[$m[1]])) {
                     $nameToId[$cnameStr] = $prefixToId[$m[1]];
                 }
+                $amt = EntityData::parseAmount($detail["投標廠商:{$m[1]}:決標金額"] ?? null);
+                if ($amt !== null && $amt > 0) {
+                    $bidderAwardAmt[$cnameStr] = $amt;
+                }
             }
-            if (str_ends_with($k, ':得標廠商')) {
+            if (preg_match('#^(決標品項:第\d+品項:得標廠商\d+(?:\(共同投標廠商\))?):得標廠商$#u', $k, $wm)) {
+                $winnerNames[$cnameStr] = true;
+                $itemAmt = EntityData::parseAmount($detail["{$wm[1]}:決標金額"] ?? null);
+                if ($itemAmt !== null && $itemAmt > 0) {
+                    $itemAwardAmt[$cnameStr] = ($itemAwardAmt[$cnameStr] ?? 0) + $itemAmt;
+                }
+                $wScoreRaw = $detail["{$wm[1]}:評選序位或總評分"] ?? null;
+                if (!isset($winnerScoreMap[$cnameStr]) && is_scalar($wScoreRaw) && trim((string)$wScoreRaw) !== '') {
+                    $winnerScoreMap[$cnameStr] = trim((string)$wScoreRaw);
+                }
+            } elseif (str_ends_with($k, ':得標廠商')) {
                 $winnerNames[$cnameStr] = true;
             } elseif (preg_match('#^(決標品項:第1品項:未得標廠商\d+):未得標廠商$#u', $k, $lm)) {
                 if (!isset($loserMeta[$cnameStr])) {
@@ -599,29 +662,60 @@ function pcc_build_summary_from_api_record(array $apiRecord): array
         }
     }
 
-    $winnerScoreRaw = $detail['決標品項:第1品項:得標廠商1:評選序位或總評分'] ?? null;
-    $winnerScore = is_scalar($winnerScoreRaw) && trim((string)$winnerScoreRaw) !== '' ? trim((string)$winnerScoreRaw) : null;
-    $winnerOrigAmt = EntityData::parseAmount($detail['決標品項:第1品項:得標廠商1:得標廠商原始投標金額'] ?? null);
+    $tenderAwardAmt = isset($apiRecord['award_amount']) && $apiRecord['award_amount'] !== null
+        ? (int)$apiRecord['award_amount']
+        : null;
+    $firstItemAwardAmt = EntityData::parseAmount($detail['決標品項:第1品項:得標廠商1:決標金額'] ?? null);
+    $singleWinnerOnly = count($winnerNames) === 1;
+
+    // Resolve each winner's individual award amount (prefer 投標廠商N:決標金額, then sum of 決標品項:決標金額)
+    $resolvedWinnerAmt = [];
+    foreach (array_keys($winnerNames) as $wName) {
+        $amt = $bidderAwardAmt[$wName] ?? $itemAwardAmt[$wName] ?? null;
+        if ($amt === null && $singleWinnerOnly && $firstItemAwardAmt !== null && $firstItemAwardAmt > 0) {
+            $amt = $firstItemAwardAmt;
+        }
+        $resolvedWinnerAmt[$wName] = $amt;
+    }
+
+    // Double-counting guard: if a multi-winner tender lists the full tender total on every co-bidder,
+    // clear individual amounts so downstream treats it honestly as an unsplit joint award.
+    if (count($winnerNames) > 1 && $tenderAwardAmt !== null && $tenderAwardAmt > 0) {
+        $sumAmt = 0;
+        $posCount = 0;
+        foreach ($resolvedWinnerAmt as $amtVal) {
+            if ($amtVal !== null && $amtVal > 0) {
+                $sumAmt += $amtVal;
+                $posCount++;
+            }
+        }
+        if ($posCount > 1 && $sumAmt > (int)round($tenderAwardAmt * 1.05)) {
+            foreach (array_keys($resolvedWinnerAmt) as $wName) {
+                $resolvedWinnerAmt[$wName] = null;
+            }
+        }
+    }
 
     $winners = [];
     $bidders = [];
     foreach (array_keys($allCompanyNames) as $cname) {
         $cid = $nameToId[$cname] ?? null;
         if (isset($winnerNames[$cname])) {
-            $isFirstWinner = count($winners) === 0;
+            $wAmt = $resolvedWinnerAmt[$cname] ?? null;
+            $wScore = $winnerScoreMap[$cname] ?? null;
             $wEntry = [
                 'company_id' => $cid,
                 'company_name' => $cname,
-                'amount' => $isFirstWinner ? ($winnerOrigAmt ?? null) : null,
+                'amount' => $wAmt,
             ];
             $winners[] = $wEntry;
             $bidders[] = [
                 'company_id' => $cid,
                 'company_name' => $cname,
                 'role' => 'winner',
-                'amount' => $isFirstWinner ? ($winnerOrigAmt ?? null) : null,
+                'amount' => $wAmt,
                 'reason' => null,
-                'score' => $isFirstWinner ? $winnerScore : null,
+                'score' => $wScore,
             ];
         } elseif (isset($loserMeta[$cname])) {
             $bidders[] = [

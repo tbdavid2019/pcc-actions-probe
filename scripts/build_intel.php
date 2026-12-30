@@ -296,6 +296,22 @@ foreach ($dedupedAwards as $row) {
     $isJointAward = $winnersCount > 1;
     $bidderCount = isset($row['bidder_count']) && $row['bidder_count'] !== null ? (int)$row['bidder_count'] : null;
 
+    // Verify whether multi-winner tender carries reliable per-winner split amounts (sum <= tender total * 1.05)
+    $jointWinnerAmtSum = 0;
+    $jointWinnersWithAmt = 0;
+    if ($isJointAward) {
+        foreach ($rowWinners as $wChk) {
+            $wa = isset($wChk['amount']) && $wChk['amount'] !== null ? (int)$wChk['amount'] : 0;
+            if ($wa > 0) {
+                $jointWinnerAmtSum += $wa;
+                $jointWinnersWithAmt++;
+            }
+        }
+    }
+    $jointAmountsReliable = !$isJointAward
+        || ($jointWinnersWithAmt > 0
+            && ($tenderAwardAmt === null || $tenderAwardAmt <= 0 || $jointWinnerAmtSum <= (int)round($tenderAwardAmt * 1.05)));
+
     foreach ($rowWinners as $w) {
         $cname = trim((string)($w['company_name'] ?? ''));
         if ($cname === '') {
@@ -305,8 +321,16 @@ foreach ($dedupedAwards as $row) {
         $digitsCid = preg_replace('/\D/', '', $rawCid);
         $taxId = ($digitsCid !== '' && strlen($digitsCid) <= 8) ? str_pad($digitsCid, 8, '0', STR_PAD_LEFT) : null;
         $winnerKey = $taxId ?? ('NAME:' . $cname);
-        $winnerAmt = isset($w['amount']) && $w['amount'] !== null ? (int)$w['amount'] : null;
-        $exclusiveAmt = !$isJointAward ? ($winnerAmt ?? $tenderAwardAmt) : null;
+        $rawWinnerAmt = isset($w['amount']) && $w['amount'] !== null && (int)$w['amount'] > 0 ? (int)$w['amount'] : null;
+        if (!$isJointAward) {
+            $winnerAmt = $rawWinnerAmt ?? $tenderAwardAmt;
+            $exclusiveAmt = $winnerAmt;
+        } else {
+            $winnerAmt = ($jointAmountsReliable && $rawWinnerAmt !== null && ($tenderAwardAmt === null || $rawWinnerAmt < $tenderAwardAmt))
+                ? $rawWinnerAmt
+                : null;
+            $exclusiveAmt = $winnerAmt;
+        }
 
         $match = pcc_match_listed_winner($taxId, $cname, $listedLookup);
         $item = [
@@ -418,10 +442,10 @@ foreach ($dedupedAwards as $row) {
                     $entry['match_types'][] = $match['listed_match_type'];
                 }
                 $entry['win_count']++;
-                if ($isJointAward) {
-                    $entry['joint_award_tender_count']++;
-                } elseif ($exclusiveAmt !== null && $exclusiveAmt > 0) {
+                if ($exclusiveAmt !== null && $exclusiveAmt > 0) {
                     $entry['exclusive_award_amount'] += $exclusiveAmt;
+                } elseif ($isJointAward) {
+                    $entry['joint_award_tender_count']++;
                 }
                 if ($tenderAwardAmt !== null && $tenderAwardAmt > $entry['max_tender_award_amount']) {
                     $entry['max_tender_award_amount'] = $tenderAwardAmt;
@@ -432,6 +456,7 @@ foreach ($dedupedAwards as $row) {
                     'company_name' => $cname,
                     'match_type' => $match['listed_match_type'],
                     'award_amount' => $tenderAwardAmt,
+                    'winner_amount' => $winnerAmt,
                     'exclusive_amount' => $exclusiveAmt,
                     'is_joint_award' => $isJointAward,
                     'winners_count' => $winnersCount,
@@ -615,6 +640,7 @@ for ($bucket = 0; $bucket < 25; $bucket++) {
                 'id' => $validCid,
                 'name' => $cname,
                 'role' => $role,
+                'amount' => isset($b['amount']) && $b['amount'] !== null && (int)$b['amount'] > 0 ? (int)$b['amount'] : null,
                 'reason' => $b['reason'] ?? null,
                 'score' => $b['score'] ?? null,
             ];
@@ -644,6 +670,17 @@ for ($bucket = 0; $bucket < 25; $bucket++) {
         $bottomPrice = isset($row['bottom_price']) && $row['bottom_price'] !== null ? (int)$row['bottom_price'] : null;
         $bidderCount = isset($row['bidder_count']) && $row['bidder_count'] !== null ? (int)$row['bidder_count'] : count($bidders);
         $isSingleBid = ($bidderCount === 1);
+        $isMultiWinner = count($winnerSummaries) > 1;
+        $winnerAmtSumStep2 = 0;
+        if ($isMultiWinner) {
+            foreach ($normalizedBidders as $nbChk) {
+                if ($nbChk['role'] === 'winner' && $nbChk['amount'] !== null) {
+                    $winnerAmtSumStep2 += $nbChk['amount'];
+                }
+            }
+        }
+        $multiAmountsReliableStep2 = !$isMultiWinner
+            || ($winnerAmtSumStep2 > 0 && ($awardAmt === null || $awardAmt <= 0 || $winnerAmtSumStep2 <= (int)round($awardAmt * 1.05)));
 
         $floorRatio = null;
         if ($bottomPrice !== null && $bottomPrice > 0 && $awardAmt !== null && $awardAmt > 0) {
@@ -679,14 +716,17 @@ for ($bucket = 0; $bucket < 25; $bucket++) {
             if ($me['role'] === 'winner') {
                 $c['wins']++;
                 $c['yearly'][$year]['wins']++;
-                if ($awardAmt !== null) {
-                    $c['total_award_amount'] += $awardAmt;
-                    $c['yearly'][$year]['award_amount'] += $awardAmt;
+                $myWinAmt = !$isMultiWinner
+                    ? ($me['amount'] ?? $awardAmt)
+                    : (($multiAmountsReliableStep2 && $me['amount'] !== null && ($awardAmt === null || $me['amount'] < $awardAmt)) ? $me['amount'] : $awardAmt);
+                if ($myWinAmt !== null) {
+                    $c['total_award_amount'] += $myWinAmt;
+                    $c['yearly'][$year]['award_amount'] += $myWinAmt;
                 }
                 if ($agencyKey !== '') {
                     $c['agencies'][$agencyKey]['wins']++;
-                    if ($awardAmt !== null) {
-                        $c['agencies'][$agencyKey]['award_amount'] += $awardAmt;
+                    if ($myWinAmt !== null) {
+                        $c['agencies'][$agencyKey]['award_amount'] += $myWinAmt;
                     }
                 }
                 if ($floorRatio !== null && $floorRatio <= 150.0) {
