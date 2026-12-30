@@ -187,6 +187,352 @@ uasort($dedupedAwards, static function (array $a, array $b): int {
     return $cmp !== 0 ? $cmp : strcmp((string)($b['filename'] ?? ''), (string)($a['filename'] ?? ''));
 });
 
+// Build Today / Recent Awards & Listed Company Stock-Impact Open API feeds
+$listedFile = "{$dataDir}/listed_companies.json";
+$listedPayload = [];
+if (is_file($listedFile)) {
+    $decodedListed = json_decode((string)file_get_contents($listedFile), true);
+    if (is_array($decodedListed)) {
+        $listedPayload = $decodedListed;
+    }
+}
+if (!empty($listedPayload)) {
+    pcc_atomic_write("{$intelRoot}/listed_companies.json", json_encode($listedPayload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) . "\n");
+}
+$listedLookup = pcc_prepare_listed_lookup($listedPayload);
+
+$awardDatesSeen = [];
+foreach ($dedupedAwards as $row) {
+    $ymd = (string)($row['date'] ?? '');
+    if ($ymd !== '') {
+        $awardDatesSeen[$ymd] = true;
+    }
+}
+$awardDatesDesc = array_keys($awardDatesSeen);
+rsort($awardDatesDesc, SORT_STRING);
+$recentAwardDates = array_slice($awardDatesDesc, 0, 14);
+$recentAwardDateSet = array_flip($recentAwardDates);
+$latestAwardsDate = $recentAwardDates[0] ?? null;
+
+$dailyAwardTendersSeen = [];
+$dailyUniqueWinners = [];
+$dailyDirectListedTickers = [];
+$dailyGroupListedTickers = [];
+$dailyListedWinnersMap = [];
+$dailyStatsByDate = [];
+foreach ($recentAwardDates as $d) {
+    $dailyAwardTendersSeen[$d] = [];
+    $dailyUniqueWinners[$d] = [];
+    $dailyDirectListedTickers[$d] = [];
+    $dailyGroupListedTickers[$d] = [];
+    $dailyStatsByDate[$d] = [
+        'date' => $d,
+        'award_tenders_count' => 0,
+        'unique_winners_count' => 0,
+        'total_win_records' => 0,
+        'listed_direct_winners_count' => 0,
+        'listed_branch_winners_count' => 0,
+        'listed_subsidiary_winners_count' => 0,
+        'listed_winners_count' => 0,
+        'listed_group_winners_count' => 0,
+        'listed_win_records' => 0,
+        'listed_group_win_records' => 0,
+        'twse_winners_count' => 0,
+        'tpex_winners_count' => 0,
+        'total_award_amount' => 0,
+        'listed_exclusive_award_amount' => 0,
+        'listed_group_exclusive_award_amount' => 0,
+    ];
+}
+
+$recentAwardItems = [];
+$recentListedItems = [];
+$todayAwardItems = [];
+$twseGroupByDate = [];
+$tpexGroupByDate = [];
+foreach ($recentAwardDates as $d) {
+    $twseGroupByDate[$d] = [];
+    $tpexGroupByDate[$d] = [];
+}
+
+foreach ($dedupedAwards as $row) {
+    $ymd = (string)($row['date'] ?? '');
+    if (!isset($recentAwardDateSet[$ymd])) {
+        continue;
+    }
+
+    $rowWinners = is_array($row['winners'] ?? null) ? $row['winners'] : [];
+    if (empty($rowWinners) && is_array($row['bidders'] ?? null)) {
+        foreach ($row['bidders'] as $b) {
+            if (($b['role'] ?? '') === 'winner') {
+                $rowWinners[] = [
+                    'company_id' => $b['company_id'] ?? null,
+                    'company_name' => $b['company_name'] ?? '',
+                    'amount' => $b['amount'] ?? null,
+                ];
+            }
+        }
+    }
+    if (empty($rowWinners)) {
+        continue;
+    }
+
+    $tenderKey = (string)($row['filename'] ?? '');
+    $tenderAwardAmt = isset($row['award_amount']) && $row['award_amount'] !== null ? (int)$row['award_amount'] : null;
+    if ($tenderKey !== '' && !isset($dailyAwardTendersSeen[$ymd][$tenderKey])) {
+        $dailyAwardTendersSeen[$ymd][$tenderKey] = true;
+        $dailyStatsByDate[$ymd]['award_tenders_count']++;
+        if ($tenderAwardAmt !== null && $tenderAwardAmt > 0) {
+            $dailyStatsByDate[$ymd]['total_award_amount'] += $tenderAwardAmt;
+        }
+    }
+
+    $budgetAmt = isset($row['budget_amount']) && $row['budget_amount'] !== null ? (int)$row['budget_amount'] : null;
+    $bottomPrice = isset($row['bottom_price']) && $row['bottom_price'] !== null ? (int)$row['bottom_price'] : null;
+    $floorRatio = ($bottomPrice !== null && $bottomPrice > 0 && $tenderAwardAmt !== null && $tenderAwardAmt > 0)
+        ? round(($tenderAwardAmt / $bottomPrice) * 100, 2)
+        : null;
+    $winnersCount = count($rowWinners);
+    $isJointAward = $winnersCount > 1;
+    $bidderCount = isset($row['bidder_count']) && $row['bidder_count'] !== null ? (int)$row['bidder_count'] : null;
+
+    foreach ($rowWinners as $w) {
+        $cname = trim((string)($w['company_name'] ?? ''));
+        if ($cname === '') {
+            continue;
+        }
+        $rawCid = trim((string)($w['company_id'] ?? ''));
+        $digitsCid = preg_replace('/\D/', '', $rawCid);
+        $taxId = ($digitsCid !== '' && strlen($digitsCid) <= 8) ? str_pad($digitsCid, 8, '0', STR_PAD_LEFT) : null;
+        $winnerKey = $taxId ?? ('NAME:' . $cname);
+        $winnerAmt = isset($w['amount']) && $w['amount'] !== null ? (int)$w['amount'] : null;
+        $exclusiveAmt = !$isJointAward ? ($winnerAmt ?? $tenderAwardAmt) : null;
+
+        $match = pcc_match_listed_winner($taxId, $cname, $listedLookup);
+        $item = [
+            'date' => $ymd,
+            'filename' => $tenderKey,
+            'type' => $row['type'] ?? '',
+            'tax_id' => $taxId,
+            'company_name' => $cname,
+            'is_listed' => $match['is_listed'],
+            'is_listed_group' => $match['is_listed_group'],
+            'listed_match_type' => $match['listed_match_type'],
+            'stock_code' => $match['stock_code'],
+            'stock_market' => $match['stock_market'],
+            'stock_symbol' => $match['stock_symbol'],
+            'stock_alias' => $match['stock_alias'],
+            'registered_name' => $match['registered_name'],
+            'parent_listed' => $match['parent_listed'],
+            'award_amount' => $tenderAwardAmt,
+            'winner_amount' => $winnerAmt,
+            'exclusive_amount' => $exclusiveAmt,
+            'budget_amount' => $budgetAmt,
+            'bottom_price' => $bottomPrice,
+            'floor_ratio' => $floorRatio,
+            'is_joint_award' => $isJointAward,
+            'winners_count' => $winnersCount,
+            'bidder_count' => $bidderCount,
+            'title' => $row['title'] ?? '',
+            'category' => $row['category'] ?? null,
+            'category_raw' => $row['category_raw'] ?? null,
+            'award_method' => $row['award_method'] ?? null,
+            'unit_id' => $row['unit_id'] ?? '',
+            'unit_name' => $row['unit_name'] ?? '',
+            'dept_name' => $row['dept_name'] ?? '',
+            'job_number' => $row['job_number'] ?? '',
+            'source_url' => $row['source_url'] ?? null,
+            'network_url' => $match['network_url'],
+            'tender_intel_url' => 'https://taiwan-tender.david888.com/?tab=intel&company=' . rawurlencode($winnerKey),
+        ];
+
+        $recentAwardItems[] = $item;
+        $dailyUniqueWinners[$ymd][$winnerKey] = true;
+        $dailyStatsByDate[$ymd]['total_win_records']++;
+
+        if ($match['is_listed_group']) {
+            $recentListedItems[] = $item;
+            $dailyStatsByDate[$ymd]['listed_group_win_records']++;
+            $stockCode = (string)($match['stock_code'] ?? '');
+            if ($match['listed_match_type'] === 'direct') {
+                $dailyStatsByDate[$ymd]['listed_direct_winners_count']++;
+            } elseif ($match['listed_match_type'] === 'branch') {
+                $dailyStatsByDate[$ymd]['listed_branch_winners_count']++;
+            } elseif ($match['listed_match_type'] === 'subsidiary') {
+                $dailyStatsByDate[$ymd]['listed_subsidiary_winners_count']++;
+            }
+            if ($match['is_listed']) {
+                $dailyStatsByDate[$ymd]['listed_win_records']++;
+                if ($stockCode !== '') {
+                    $dailyDirectListedTickers[$ymd][$stockCode] = true;
+                }
+                if ($exclusiveAmt !== null && $exclusiveAmt > 0) {
+                    $dailyStatsByDate[$ymd]['listed_exclusive_award_amount'] += $exclusiveAmt;
+                }
+            }
+            if ($stockCode !== '') {
+                $dailyGroupListedTickers[$ymd][$stockCode] = true;
+                if (($match['stock_market'] ?? '') === 'TPEx') {
+                    $tpexGroupByDate[$ymd][$stockCode] = true;
+                } else {
+                    $twseGroupByDate[$ymd][$stockCode] = true;
+                }
+            }
+            if ($exclusiveAmt !== null && $exclusiveAmt > 0) {
+                $dailyStatsByDate[$ymd]['listed_group_exclusive_award_amount'] += $exclusiveAmt;
+            }
+        }
+
+        if ($ymd === $latestAwardsDate) {
+            $todayAwardItems[] = $item;
+            if ($match['is_listed_group'] && !empty($match['stock_code'])) {
+                $sCode = (string)$match['stock_code'];
+                if (!isset($dailyListedWinnersMap[$sCode])) {
+                    $dailyListedWinnersMap[$sCode] = [
+                        'stock_code' => $sCode,
+                        'stock_market' => $match['stock_market'],
+                        'stock_symbol' => $match['stock_symbol'],
+                        'stock_alias' => $match['stock_alias'],
+                        'listed_company_name' => $match['listed_match_type'] === 'direct'
+                            ? $match['registered_name']
+                            : ($match['parent_listed'][0]['name'] ?? $match['registered_name']),
+                        'listed_tax_id' => $match['listed_match_type'] === 'direct'
+                            ? $taxId
+                            : ($match['parent_listed'][0]['tax_id'] ?? $taxId),
+                        'match_types' => [],
+                        'win_count' => 0,
+                        'exclusive_award_amount' => 0,
+                        'joint_award_tender_count' => 0,
+                        'max_tender_award_amount' => 0,
+                        'network_url' => 'https://taiwan-company-network.david888.com/graph?company=' . rawurlencode((string)(
+                            $match['listed_match_type'] === 'direct'
+                                ? $match['registered_name']
+                                : ($match['parent_listed'][0]['name'] ?? $match['registered_name'])
+                        )),
+                        'stock_url' => 'https://stockdata.david888.com/',
+                        'wins' => [],
+                    ];
+                }
+                $entry = &$dailyListedWinnersMap[$sCode];
+                if (!in_array($match['listed_match_type'], $entry['match_types'], true)) {
+                    $entry['match_types'][] = $match['listed_match_type'];
+                }
+                $entry['win_count']++;
+                if ($isJointAward) {
+                    $entry['joint_award_tender_count']++;
+                } elseif ($exclusiveAmt !== null && $exclusiveAmt > 0) {
+                    $entry['exclusive_award_amount'] += $exclusiveAmt;
+                }
+                if ($tenderAwardAmt !== null && $tenderAwardAmt > $entry['max_tender_award_amount']) {
+                    $entry['max_tender_award_amount'] = $tenderAwardAmt;
+                }
+                $entry['wins'][] = [
+                    'filename' => $tenderKey,
+                    'tax_id' => $taxId,
+                    'company_name' => $cname,
+                    'match_type' => $match['listed_match_type'],
+                    'award_amount' => $tenderAwardAmt,
+                    'exclusive_amount' => $exclusiveAmt,
+                    'is_joint_award' => $isJointAward,
+                    'winners_count' => $winnersCount,
+                    'title' => $row['title'] ?? '',
+                    'category' => $row['category'] ?? null,
+                    'category_raw' => $row['category_raw'] ?? null,
+                    'unit_name' => $row['unit_name'] ?? '',
+                    'source_url' => $row['source_url'] ?? null,
+                ];
+                unset($entry);
+            }
+        }
+    }
+}
+
+foreach ($recentAwardDates as $d) {
+    $dailyStatsByDate[$d]['unique_winners_count'] = count($dailyUniqueWinners[$d]);
+    $dailyStatsByDate[$d]['listed_winners_count'] = count($dailyDirectListedTickers[$d]);
+    $dailyStatsByDate[$d]['listed_group_winners_count'] = count($dailyGroupListedTickers[$d]);
+    $dailyStatsByDate[$d]['twse_winners_count'] = count($twseGroupByDate[$d]);
+    $dailyStatsByDate[$d]['tpex_winners_count'] = count($tpexGroupByDate[$d]);
+}
+
+$dailyListedSummary = array_values($dailyListedWinnersMap);
+usort($dailyListedSummary, static function (array $a, array $b): int {
+    $cmp = ($b['exclusive_award_amount'] ?: $b['max_tender_award_amount']) <=> ($a['exclusive_award_amount'] ?: $a['max_tender_award_amount']);
+    return $cmp !== 0 ? $cmp : ($b['win_count'] <=> $a['win_count']);
+});
+
+$todayTaipei = date('Ymd');
+$latestAwardsStats = $latestAwardsDate && isset($dailyStatsByDate[$latestAwardsDate])
+    ? $dailyStatsByDate[$latestAwardsDate]
+    : null;
+
+$dailyTodayPayload = [
+    'schema_version' => 1,
+    'generated_at' => date('c'),
+    'today_taipei' => $todayTaipei,
+    'date' => $latestAwardsDate,
+    'is_today' => $latestAwardsDate === $todayTaipei,
+    'sources' => [
+        'tenders' => 'https://web.pcc.gov.tw/',
+        'listed_companies' => 'https://taiwan-company-network.david888.com/api/v1/listed-by-tax-id.json',
+    ],
+    'stats' => $latestAwardsStats,
+    'listed_winners_summary' => $dailyListedSummary,
+    'items' => $todayAwardItems,
+];
+pcc_atomic_write(
+    "{$intelRoot}/daily_awards_today.json",
+    json_encode($dailyTodayPayload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) . "\n"
+);
+
+$recentListedPayload = [
+    'schema_version' => 1,
+    'generated_at' => date('c'),
+    'today_taipei' => $todayTaipei,
+    'dates' => array_values($recentAwardDates),
+    'daily_stats' => array_values($dailyStatsByDate),
+    'count' => count($recentListedItems),
+    'items' => $recentListedItems,
+];
+pcc_atomic_write(
+    "{$intelRoot}/recent_listed_awards.json",
+    json_encode($recentListedPayload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) . "\n"
+);
+
+$recentAwardsPayload = json_encode([
+    'schema_version' => 1,
+    'generated_at' => date('c'),
+    'today_taipei' => $todayTaipei,
+    'dates' => array_values($recentAwardDates),
+    'daily_stats' => array_values($dailyStatsByDate),
+    'count' => count($recentAwardItems),
+    'items' => $recentAwardItems,
+], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+pcc_atomic_write("{$intelRoot}/recent_awards.json.gz", gzencode($recentAwardsPayload ?: '{}', 6));
+
+unset(
+    $listedPayload,
+    $listedLookup,
+    $awardDatesSeen,
+    $awardDatesDesc,
+    $recentAwardDateSet,
+    $dailyAwardTendersSeen,
+    $dailyUniqueWinners,
+    $dailyDirectListedTickers,
+    $dailyGroupListedTickers,
+    $dailyListedWinnersMap,
+    $recentAwardItems,
+    $recentListedItems,
+    $todayAwardItems,
+    $dailyListedSummary,
+    $dailyTodayPayload,
+    $recentListedPayload,
+    $recentAwardsPayload,
+    $twseGroupByDate,
+    $tpexGroupByDate
+);
+gc_collect_cycles();
+
 // Clean stale shard files before writing fresh ones
 if (is_dir($byIdRoot)) {
     foreach (glob("{$byIdRoot}/*.{json,json.gz}", GLOB_BRACE) ?: [] as $oldShard) {
@@ -591,6 +937,17 @@ $summary = [
     'total_companies' => count($searchIndex),
     'open_tenders_count' => $openTendersCount,
     'open_tenders_dates' => array_values($openDatesWindow),
+    'latest_awards_date' => $latestAwardsDate,
+    'recent_awards_dates' => array_values($recentAwardDates),
+    'latest_awards_stats' => $latestAwardsStats,
+    'endpoints' => [
+        'daily_awards_today' => 'daily_awards_today.json',
+        'recent_listed_awards' => 'recent_listed_awards.json',
+        'recent_awards' => 'recent_awards.json.gz',
+        'listed_companies' => 'listed_companies.json',
+        'open_tenders' => 'open_tenders.json.gz',
+        'search_index' => 'search_index.json.gz',
+    ],
     'shards' => $shardMeta,
 ];
 

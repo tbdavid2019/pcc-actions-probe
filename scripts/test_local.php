@@ -169,6 +169,39 @@ assert_same(100.0, (float)$winnerProfile['stats']['win_rate'], 'Winner win_rate 
 assert_same(97.37, (float)$winnerProfile['stats']['floor_ratio_avg'], 'Winner floor ratio computed');
 assert_same(true, is_file($tmpDir . '/intel/search_index.json.gz'), 'search_index.json.gz generated');
 
+// 9. Listed company matching (direct + branch + subsidiary)
+$listedLookup = pcc_prepare_listed_lookup([
+    'byTaxId' => [
+        '16541333' => ['tax_id' => '16541333', 'code' => '5212', 'market' => 'TPEx', 'symbol' => '5212.TWO', 'alias' => '凌網', 'name' => '凌網科技股份有限公司'],
+        '96979933' => ['tax_id' => '96979933', 'code' => '2412', 'market' => 'TWSE', 'symbol' => '2412.TW', 'alias' => '中華電', 'name' => '中華電信股份有限公司'],
+    ],
+    'affiliatedByTaxId' => [
+        '56610834' => [
+            'tax_id' => '56610834',
+            'name' => '凌網資訊股份有限公司',
+            'parents' => [['tax_id' => '16541333', 'code' => '5212', 'market' => 'TPEx', 'symbol' => '5212.TWO', 'alias' => '凌網', 'name' => '凌網科技股份有限公司']],
+        ],
+    ],
+]);
+$mDirect = pcc_match_listed_winner('96979933', '中華電信股份有限公司', $listedLookup);
+assert_same(true, $mDirect['is_listed'], 'Direct listed match is_listed');
+assert_same('direct', $mDirect['listed_match_type'], 'Direct listed match type');
+assert_same('2412.TW', $mDirect['stock_symbol'], 'Direct listed stock symbol');
+
+$mBranch = pcc_match_listed_winner('27950876', '中華電信股份有限公司企業客戶分公司', $listedLookup);
+assert_same(true, $mBranch['is_listed'], 'Branch listed match is_listed');
+assert_same('branch', $mBranch['listed_match_type'], 'Branch listed match type');
+assert_same('2412', $mBranch['stock_code'], 'Branch listed stock code');
+
+$mSub = pcc_match_listed_winner('56610834', '凌網資訊股份有限公司 (HYWEB SYSTEM SERVICES CO., LTD.)', $listedLookup);
+assert_same(false, $mSub['is_listed'], 'Subsidiary is not direct listed');
+assert_same(true, $mSub['is_listed_group'], 'Subsidiary is listed group');
+assert_same('subsidiary', $mSub['listed_match_type'], 'Subsidiary match type');
+assert_same('5212.TWO', $mSub['stock_symbol'], 'Subsidiary parent stock symbol');
+
+$mNone = pcc_match_listed_winner('12345678', '一般未上市有限公司', $listedLookup);
+assert_same(false, $mNone['is_listed_group'], 'Unlisted company remains unlisted');
+
 // Cleanup temp directory
 exec('rm -rf ' . escapeshellarg($tmpDir));
 

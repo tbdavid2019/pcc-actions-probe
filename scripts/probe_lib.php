@@ -934,3 +934,148 @@ function pcc_load_taiwan_holidays(string $year, string $dataDir, bool $allowNetw
     return $map;
 }
 
+function pcc_normalize_company_base(string $name): string
+{
+    $cleaned = preg_replace('/\s*\([^)]*\)\s*$/u', '', trim($name));
+    return trim((string)$cleaned);
+}
+
+function pcc_extract_company_branch_head(string $baseName): ?string
+{
+    if (preg_match('/^(.+?(?:股份有限公司|有限公司))(.+)$/u', $baseName, $m)) {
+        return trim($m[1]);
+    }
+    return null;
+}
+
+/**
+ * Prepare fast lookup tables for listed companies (byTaxId, affiliatedByTaxId) and their head office names.
+ *
+ * @param array<string, mixed> $listedPayload
+ * @return array<string, mixed>
+ */
+function pcc_prepare_listed_lookup(array $listedPayload): array
+{
+    $byTaxId = is_array($listedPayload['byTaxId'] ?? null) ? $listedPayload['byTaxId'] : [];
+    $affByTaxId = is_array($listedPayload['affiliatedByTaxId'] ?? null) ? $listedPayload['affiliatedByTaxId'] : [];
+
+    $byName = [];
+    foreach ($byTaxId as $entry) {
+        if (!is_array($entry) || empty($entry['name'])) {
+            continue;
+        }
+        $byName[trim((string)$entry['name'])] = $entry;
+    }
+
+    $affByName = [];
+    foreach ($affByTaxId as $entry) {
+        if (!is_array($entry) || empty($entry['name'])) {
+            continue;
+        }
+        $affByName[trim((string)$entry['name'])] = $entry;
+    }
+
+    return [
+        'byTaxId' => $byTaxId,
+        'byName' => $byName,
+        'affiliatedByTaxId' => $affByTaxId,
+        'affiliatedByName' => $affByName,
+    ];
+}
+
+/**
+ * Resolve a tender winner against direct TWSE/TPEx companies, branch offices (分公司/營運處), and corporate subsidiaries.
+ *
+ * @return array<string, mixed>
+ */
+function pcc_match_listed_winner(?string $taxId, string $companyName, array $lookup): array
+{
+    $cleanId = '';
+    $digits = preg_replace('/\D/', '', (string)$taxId);
+    if ($digits !== '' && strlen($digits) <= 8) {
+        $cleanId = str_pad($digits, 8, '0', STR_PAD_LEFT);
+    }
+
+    $baseName = pcc_normalize_company_base($companyName);
+    $branchHead = pcc_extract_company_branch_head($baseName);
+
+    $byTaxId = $lookup['byTaxId'] ?? [];
+    $byName = $lookup['byName'] ?? [];
+    $affByTaxId = $lookup['affiliatedByTaxId'] ?? [];
+    $affByName = $lookup['affiliatedByName'] ?? [];
+
+    $direct = null;
+    $matchType = null;
+    if ($cleanId !== '' && isset($byTaxId[$cleanId])) {
+        $direct = $byTaxId[$cleanId];
+        $matchType = 'direct';
+    } elseif ($baseName !== '' && isset($byName[$baseName])) {
+        $direct = $byName[$baseName];
+        $matchType = 'direct';
+    } elseif ($branchHead !== null && isset($byName[$branchHead])) {
+        $direct = $byName[$branchHead];
+        $matchType = 'branch';
+    }
+
+    if (is_array($direct)) {
+        return [
+            'is_listed' => true,
+            'is_listed_group' => true,
+            'listed_match_type' => $matchType,
+            'stock_code' => $direct['code'] ?? null,
+            'stock_market' => $direct['market'] ?? null,
+            'stock_symbol' => $direct['symbol'] ?? null,
+            'stock_alias' => $direct['alias'] ?? null,
+            'registered_name' => $direct['name'] ?? null,
+            'parent_listed' => $matchType === 'branch' ? [[
+                'tax_id' => $direct['tax_id'] ?? null,
+                'code' => $direct['code'] ?? null,
+                'market' => $direct['market'] ?? null,
+                'symbol' => $direct['symbol'] ?? null,
+                'alias' => $direct['alias'] ?? null,
+                'name' => $direct['name'] ?? null,
+            ]] : [],
+            'network_url' => $direct['webUrl'] ?? ('https://taiwan-company-network.david888.com/graph?company=' . rawurlencode((string)($direct['name'] ?? $baseName))),
+        ];
+    }
+
+    $aff = null;
+    if ($cleanId !== '' && isset($affByTaxId[$cleanId])) {
+        $aff = $affByTaxId[$cleanId];
+    } elseif ($baseName !== '' && isset($affByName[$baseName])) {
+        $aff = $affByName[$baseName];
+    } elseif ($branchHead !== null && isset($affByName[$branchHead])) {
+        $aff = $affByName[$branchHead];
+    }
+
+    if (is_array($aff) && !empty($aff['parents']) && is_array($aff['parents'])) {
+        $primaryParent = $aff['parents'][0];
+        return [
+            'is_listed' => false,
+            'is_listed_group' => true,
+            'listed_match_type' => 'subsidiary',
+            'stock_code' => $primaryParent['code'] ?? null,
+            'stock_market' => $primaryParent['market'] ?? null,
+            'stock_symbol' => $primaryParent['symbol'] ?? null,
+            'stock_alias' => $primaryParent['alias'] ?? null,
+            'registered_name' => $aff['name'] ?? $baseName,
+            'parent_listed' => $aff['parents'],
+            'network_url' => $aff['webUrl'] ?? ('https://taiwan-company-network.david888.com/graph?company=' . rawurlencode((string)($aff['name'] ?? $baseName))),
+        ];
+    }
+
+    return [
+        'is_listed' => false,
+        'is_listed_group' => false,
+        'listed_match_type' => null,
+        'stock_code' => null,
+        'stock_market' => null,
+        'stock_symbol' => null,
+        'stock_alias' => null,
+        'registered_name' => $baseName !== '' ? $baseName : null,
+        'parent_listed' => [],
+        'network_url' => $baseName !== '' ? ('https://taiwan-company-network.david888.com/graph?company=' . rawurlencode($baseName)) : null,
+    ];
+}
+
+
