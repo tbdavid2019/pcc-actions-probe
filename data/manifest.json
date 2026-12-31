@@ -1,20 +1,20 @@
 {
     "schema_version": 1,
     "source": "https://web.pcc.gov.tw/",
-    "updated_at": "2026-12-31T19:52:49+08:00",
+    "updated_at": "2027-01-01T02:31:20+08:00",
     "latest_date": 20261231,
     "oldest_date": 20240102,
     "total_dates": 742,
     "total_listed_records": 19621,
-    "total_parsed_records": 1826042,
+    "total_parsed_records": 1826047,
     "last_run": {
-        "finished_at": "2026-12-31T19:52:49+08:00",
+        "finished_at": "2027-01-01T02:31:20+08:00",
         "verdict": "OPENFUN_API_COMPLETE",
         "source_mode": "openfun_api",
         "php_version": "8.6.1",
         "proxy_mode": "direct",
         "egress_country": "US",
-        "newly_saved": 249
+        "newly_saved": 5
     },
     "dates": {
         "20261231": {
@@ -22,7 +22,7 @@
             "list_publish_count": 0,
             "list_unpublish_count": 0,
             "list_total": 0,
-            "parsed_count": 4005,
+            "parsed_count": 4010,
             "complete": true,
             "list_file": null,
             "data_file": "data/tenders/2026/20261231.jsonl.gz"
